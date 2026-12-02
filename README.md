@@ -76,6 +76,14 @@ config.art = {
 
 图案只能修改终止标记后的填充位，定位、时序、正文及不可编辑模块会自动跳过，每帧重新计算纠错码。一个区域不保证全部可绘制，请查看返回的 `artWritableModules`，必要时增大版本或调整区域。文字、字体、图形、滚动方向、帧序列和速度策略均由调用方自行生成。
 
+### 通用像素覆盖图与图片导出
+
+`config.overlay = {x:'center', y:'center', width:9, height:9, pixels:'...'}` 可在最终二维码上叠加调用方提供的静态像素图。坐标也可传整数，单位为模块；`pixels` 按行排列，长度为宽乘高，`0` 使用背景色，`1` 使用前景色，`.` 保留原图。覆盖图之外不作修改，`paddingBackground:'original'` 仍保留原填充图案。本接口不内置任何文字、图标或业务形状。
+
+与 `art` 不同，`overlay` 会覆盖正文和功能模块，可能损害可扫描性；调用方应选择小区域和足够的纠错等级，并自行解码验证输出。`QR_ART_READY.capabilities` 中的 `bitmap-overlay` 表示支持此接口。
+
+`config.exportImage:true` 会使 `QR_ART_RENDERED` 的结果包含 `image`（首帧 PNG data URL）；未请求时不导出。`image-export` 表示具备导出能力。输入仍然仅为 `text`，图片识别与输出解码校验均由调用方负责；嵌入页不解码图片、不发起图片上传。
+
 ### 部署与调试
 
 本地调试可通过 `QRArtEmbed.render(config)`、`drawFrame(index)`、`stop()` 和 `getState()` 检查渲染；这不赋予跨域父页面访问子页面 DOM 的权限。普通编辑器的生成行为不受这些可选接口影响。

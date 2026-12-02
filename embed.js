@@ -83,6 +83,15 @@
       art = {x,y,width,height,frames,frameDuration,loop:input.loop !== false};
     }
     const paddingBackground = config.paddingBackground ?? 'original';
+    let overlay = null;
+    if(config.overlay != null){
+      const input=config.overlay;
+      const width=integer(input.width,1,1,count,'覆盖图宽度'),height=integer(input.height,1,1,count,'覆盖图高度');
+      const x=integer(input.x==='center'?Math.floor((count-width)/2):input.x,0,0,count-width,'覆盖图 X');
+      const y=integer(input.y==='center'?Math.floor((count-height)/2):input.y,0,0,count-height,'覆盖图 Y');
+      if(typeof input.pixels!=='string'||input.pixels.length!==width*height||/[^01.]/.test(input.pixels))throw new Error('覆盖图须为按行排列的 0、1、. 字符串');
+      overlay={x,y,width,height,pixels:input.pixels};
+    }
     if (!['original',0,1].includes(paddingBackground)) throw new Error('paddingBackground 须为 original、0 或 1');
     const moduleSize = integer(config.moduleSize,8,1,32,'模块边长');
     const margin = integer(config.margin,moduleSize*4,0,256,'外边距');
@@ -90,7 +99,7 @@
     const moduleScale = config.moduleScale ?? 1, moduleShape = config.moduleShape ?? 'square';
     if (!Number.isFinite(moduleScale) || moduleScale < .2 || moduleScale > 1) throw new Error('模块缩放须为 0.2–1');
     if (!['square','circle'].includes(moduleShape)) throw new Error('模块样式须为 square 或 circle');
-    return {text,version,level,mask:actualMask,make,base,count,cells,art,padStart,dataBytes,paddingBackground,
+    return {text,version,level,mask:actualMask,make,base,count,cells,art,overlay,padStart,dataBytes,paddingBackground,exportImage:config.exportImage===true,
       moduleSize,margin,moduleScale,moduleShape,foreground:color(config.foreground,'#000000'),background:color(config.background,'#ffffff'),
       animate:config.animate !== false};
   }
@@ -120,6 +129,14 @@
       if (!fixed && s.moduleShape === 'circle') { ctx.beginPath(); ctx.arc(left+edge/2,top+edge/2,edge/2,0,Math.PI*2); ctx.fill(); }
       else ctx.fillRect(left,top,edge,edge);
     }
+    if(s.overlay){
+      const {x,y,width,height,pixels}=s.overlay;
+      for(let row=0;row<height;row++)for(let col=0;col<width;col++){
+        const pixel=pixels[row*width+col];if(pixel==='.')continue;
+        ctx.fillStyle=pixel==='1'?s.foreground:s.background;
+        ctx.fillRect(s.margin+(x+col)*s.moduleSize,s.margin+(y+row)*s.moduleSize,s.moduleSize,s.moduleSize);
+      }
+    }
     s.qr = qr; s.frameIndex = index;
   }
   function stop() { cancelAnimationFrame(animation); animation = 0; lastTime = null; }
@@ -144,7 +161,7 @@
     const art = state.art;
     return {size:canvas.width,modules:state.count,version:state.version,ecc:state.level,mask:state.mask,
       editableModules:state.cells.length,artWritableModules:art ? state.cells.filter(c=>c.x>=art.x&&c.x<art.x+art.width&&c.y>=art.y&&c.y<art.y+art.height).length : 0,
-      frameCount:art?.frames.length ?? 1};
+      frameCount:art?.frames.length ?? 1,...(state.exportImage?{image:canvas.toDataURL('image/png')}:{})};
   }
   window.addEventListener('message', event => {
     if (event.source !== parent || parent === window || event.data?.protocol !== protocol) return;
@@ -160,5 +177,5 @@
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else resume(); });
   window.addEventListener('pagehide',stop);
   globalThis.QRArtEmbed = {render,drawFrame,stop,getState:()=>state};
-  if (parent !== window) parent.postMessage({type:'QR_ART_READY',protocol,capabilities:['bitmap-frames','qr-parameters']},'*');
+  if (parent !== window) parent.postMessage({type:'QR_ART_READY',protocol,capabilities:['bitmap-frames','qr-parameters','bitmap-overlay','image-export']},'*');
 })();
