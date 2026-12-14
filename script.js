@@ -750,12 +750,7 @@ async function processVideoFramesForPreview(reason = '正在处理视频帧', op
 
         for (let i = 0; i < totalFrames; i++) {
             if (computeCancelRequested) return null;
-            if (shouldShowProgress) {
-                if (computeSubtitle) computeSubtitle.textContent = reason;
-                if (showFrameProgress) {
-                    setFrameComputeProgress(0, 1);
-                }
-            }
+            if (shouldShowProgress && showFrameProgress) setFrameComputeProgress(0, 1);
 
             let capturedTime = 0;
             if (i === 0 && firstFrameImage) {
@@ -938,7 +933,6 @@ async function processAnimatedFramesForArt(reason = '正在处理动图帧') {
     try {
         for (let idx = 0; idx < totalFrames; idx++) {
             if (computeCancelRequested) return null;
-            if (computeSubtitle) computeSubtitle.textContent = reason;
             setFrameComputeProgress(0, 1);
 
             const frame = uploadInfo.gifFrames[idx];
@@ -1294,9 +1288,7 @@ let animatedArtCache = null;
 let suppressComputeOverlay = false;
 let padFreedomModeActive = false;
 let dynamicPreviewRestartNonce = 0;
-let computeProgressStartMs = 0;
-let computeProgressLastDone = 0;
-let computeProgressLastTotal = 1;
+let progressTiming = null;
 let animatedFrameProgressContext = null;
 
 function isImageBasisMode() {
@@ -3934,54 +3926,57 @@ function showComputeOverlay(titleText, subtitleText, options = {}) {
     if (!computeOverlay) return;
     const showFrameProgress = !!options.showFrameProgress;
     computeCancelRequested = false;
-    computeProgressStartMs = performance.now();
-    computeProgressLastDone = 0;
-    computeProgressLastTotal = 1;
+    progressTiming = {
+        start: performance.now(), total: 0, sampled: 0, msPerUnit: 0,
+        lastPaint: -Infinity, lastDetail: -Infinity, showFrameProgress
+    };
     computeOverlay.style.display = 'flex';
     if (computeTitle) computeTitle.textContent = titleText || '计算中...';
     if (computeSubtitle) computeSubtitle.textContent = subtitleText || '正在处理';
     if (computeProgressBar) computeProgressBar.style.width = '0%';
-    if (computeProgressText) computeProgressText.textContent = '0% (0/1) · 预计剩余 --:--';
+    if (computeProgressText) computeProgressText.textContent = '0% (0/1) · 本阶段预计剩余 --:--';
     if (computeFrameProgressGroup) computeFrameProgressGroup.style.display = showFrameProgress ? 'block' : 'none';
     if (computeFrameProgressBar) computeFrameProgressBar.style.width = '0%';
     if (computeFrameProgressText) computeFrameProgressText.textContent = '0% (0/1)';
 }
 
-function setComputeProgress(done, total) {
-    if (!computeOverlay || !computeProgressBar || !computeProgressText) return;
+function setComputeProgress(done, total, remainingSeconds) {
+    const timing = progressTiming;
+    if (!timing || !computeProgressBar || !computeProgressText) return;
     const t = Math.max(1, total || 1);
     const d = Math.max(0, Math.min(t, done || 0));
-    if (!computeProgressStartMs || d < computeProgressLastDone || t !== computeProgressLastTotal) {
-        computeProgressStartMs = performance.now();
+    const now = performance.now();
+    if (timing.total !== t || d < timing.sampled) {
+        if (timing.sampled) timing.start = now;
+        timing.total = t;
+        timing.sampled = timing.msPerUnit = 0;
+        timing.lastPaint = -Infinity;
     }
-    computeProgressLastDone = d;
-    computeProgressLastTotal = t;
-
-    const pct = Math.round((d / t) * 100);
+    // Sample completed units in batches. Fractional block progress excludes
+    // frame decoding and painting, so it must not drive the speed estimate.
+    const elapsed = now - timing.start;
+    if (Number.isInteger(d) && d > timing.sampled && elapsed >= 250) {
+        const sample = elapsed / (d - timing.sampled);
+        const weight = 1 - Math.exp(-elapsed / 2000);
+        timing.msPerUnit = timing.msPerUnit
+            ? timing.msPerUnit + weight * (sample - timing.msPerUnit) : sample;
+        timing.start = now;
+        timing.sampled = d;
+    }
+    if (d < t && now - timing.lastPaint < 80) return;
+    timing.lastPaint = now;
+    const pct = d === t ? 100 : Math.min(99, Math.round(d / t * 100));
+    const seconds = remainingSeconds ?? (timing.msPerUnit ? (t - d) * timing.msPerUnit / 1000 : null);
+    const eta = d === t ? '00:00' : seconds === null ? '--:--' : formatDurationHMS(Math.max(1, Math.ceil(seconds)));
     computeProgressBar.style.width = `${pct}%`;
-
-    let etaText = '--:--';
-    if (d >= t) {
-        etaText = '00:00';
-    } else if (d > 0) {
-        const elapsedSec = (performance.now() - computeProgressStartMs) / 1000;
-        if (elapsedSec > 0.05) {
-            const speed = d / elapsedSec;
-            if (speed > 0) {
-                const remainSec = (t - d) / speed;
-                etaText = formatDurationHMS(remainSec);
-            }
-        }
-    }
-
-    const frameMode = !!(computeFrameProgressGroup && computeFrameProgressGroup.style.display !== 'none');
-    const shownDone = frameMode ? Math.min(t, Math.floor(d)) : Math.round(d);
-    const shownTotal = frameMode ? Math.floor(t) : Math.round(t);
-    computeProgressText.textContent = `${pct}% (${formatProgressCount(shownDone)}/${formatProgressCount(shownTotal)}) · 预计剩余 ${etaText}`;
+    computeProgressText.textContent = `${pct}% (${Math.floor(d)}/${t}) · 本阶段预计剩余 ${eta}`;
 }
 
 function setFrameComputeProgress(done, total) {
-    if (!computeOverlay || !computeFrameProgressBar || !computeFrameProgressText) return;
+    if (!progressTiming?.showFrameProgress || !computeFrameProgressBar || !computeFrameProgressText) return;
+    const now = performance.now();
+    if (now - progressTiming.lastDetail < 80) return;
+    progressTiming.lastDetail = now;
     const t = Math.max(1, total || 1);
     const d = Math.max(0, Math.min(t, done || 0));
     const pct = Math.round((d / t) * 100);
@@ -3990,6 +3985,7 @@ function setFrameComputeProgress(done, total) {
 }
 
 function hideComputeOverlay() {
+    progressTiming = null;
     if (!computeOverlay) return;
     computeOverlay.style.display = 'none';
 }
@@ -4870,8 +4866,9 @@ async function updateQR(options = {}) {
                         if (animatedFrameProgressContext && animatedFrameProgressContext.totalFrames > 0) {
                             const t = Math.max(1, total || 1);
                             const d = Math.max(0, Math.min(t, done || 0));
-                            const overallDone = animatedFrameProgressContext.frameIndex + (d / t);
-                            setComputeProgress(overallDone, animatedFrameProgressContext.totalFrames);
+                            // The outer loop reports completion after rendering the frame.
+                            if (d < t) setComputeProgress(animatedFrameProgressContext.frameIndex + d / t,
+                                animatedFrameProgressContext.totalFrames);
                         }
                     } else {
                         setComputeProgress(done, total);
@@ -5983,11 +5980,12 @@ async function exportMultiLayerAnimated(mime) {
 
     const isWebm = mime === 'video/webm';
     const showProgress = totalSegs > 20;
+    const previousSuppression = suppressComputeOverlay;
+    suppressComputeOverlay = true;
     const originalBytes = [...currentSuffixBytes];
     if (showProgress) {
-        showComputeOverlay('计算中...', '正在逐帧计算导出内容', { showFrameProgress: true });
+        showComputeOverlay('计算中...', '正在逐帧计算导出内容');
         setComputeProgress(0, totalSegs);
-        setFrameComputeProgress(0, 1);
     }
 
     const buildCompositeAt = (t) => {
@@ -6037,7 +6035,6 @@ async function exportMultiLayerAnimated(mime) {
                 const delay = Math.max(10, timeline[s + 1] - timeline[s]);
                 await new Promise((resolve) => setTimeout(resolve, Math.min(500, delay)));
                 if (showProgress) {
-                    setFrameComputeProgress(1, 1);
                     setComputeProgress(s + 1, totalSegs);
                 }
             }
@@ -6046,11 +6043,7 @@ async function exportMultiLayerAnimated(mime) {
             return new Blob(chunks, { type: 'video/webm' });
         }
 
-        const gif = new GIF({
-            workers: 2,
-            quality: 10,
-            workerScript: getGifWorkerScriptUrl()
-        });
+        const gif = createGifEncoder();
 
         for (let s = 0; s < totalSegs; s++) {
             if (computeCancelRequested) throw new Error('导出已取消');
@@ -6058,19 +6051,17 @@ async function exportMultiLayerAnimated(mime) {
             const delay = Math.max(10, timeline[s + 1] - timeline[s]);
             gif.addFrame(canvas, { copy: true, delay });
             if (showProgress) {
-                setFrameComputeProgress(1, 1);
                 setComputeProgress(s + 1, totalSegs);
+                if (s % 4 === 0) await cooperativeYield();
             }
         }
         renderQR(false);
-        return await new Promise((resolve) => {
-            gif.on('finished', (blob) => resolve(blob));
-            gif.render();
-        });
+        return await encodeGif(gif);
     } finally {
+        suppressComputeOverlay = previousSuppression;
         currentSuffixBytes = [...originalBytes];
-        updateQR();
         if (showProgress) hideComputeOverlay();
+        updateQR();
     }
 }
 
@@ -6157,7 +6148,39 @@ function exportStaticBlob(mime) {
     });
 }
 
+function createGifEncoder() {
+    // The encoder queues independent frames and reassembles them in input order.
+    const cores = navigator.hardwareConcurrency || 4;
+    return new GIF({
+        workers: Math.min(4, Math.max(1, cores - 1)),
+        quality: 10,
+        workerScript: getGifWorkerScriptUrl()
+    });
+}
+
+async function encodeGif(gif) {
+    const count = gif.frames.length;
+    const abort = () => gif.abort();
+    if (computeCancelRequested) throw new Error('导出已取消');
+    showComputeOverlay('导出中...', '正在编码 GIF');
+    setComputeProgress(0, count);
+    computeCancelBtn?.addEventListener('click', abort);
+    try {
+        return await new Promise((resolve, reject) => {
+            gif.on('progress', ratio => setComputeProgress(Math.round(ratio * count), count));
+            gif.on('finished', resolve);
+            gif.on('abort', () => reject(new Error('导出已取消')));
+            gif.render();
+        });
+    } finally {
+        computeCancelBtn?.removeEventListener('click', abort);
+        for (const worker of gif.freeWorkers) worker.terminate();
+        hideComputeOverlay();
+    }
+}
+
 async function exportGifBlob() {
+    computeCancelRequested = false;
     if (!uploadInfo || !window.GIF) {
         return await exportStaticBlob('image/png');
     }
@@ -6181,11 +6204,7 @@ async function exportGifBlob() {
         return await exportStaticBlob('image/png');
     }
 
-    const gif = new GIF({
-        workers: 2,
-        quality: 10,
-        workerScript: getGifWorkerScriptUrl()
-    });
+    const gif = createGifEncoder();
 
     const artisticOn = !!(artisticModeCb && artisticModeCb.checked);
     if (artisticOn) {
@@ -6201,36 +6220,29 @@ async function exportGifBlob() {
         const frameRenderer = createGifFrameRenderer(fctx, frameCanvas);
         frameRenderer.reset();
 
-        for (let i = 0; i < cache.frames.length; i++) {
-            const item = cache.frames[i];
-            const frame = uploadInfo.gifFrames[i];
-            const fullFrame = uploadInfo.gifFullFrames && uploadInfo.gifFullFrames[i];
-            if (fullFrame) {
-                drawFullFrameToCanvas(fullFrame, fctx, frameCanvas);
-            } else {
-                frameRenderer.draw(frame);
-            }
+        const output = document.createElement('canvas');
+        const outputCtx = output.getContext('2d', { willReadFrequently: true });
+        showComputeOverlay('导出中...', '正在绘制 GIF 帧');
+        setComputeProgress(0, cache.frames.length);
+        try {
+            for (const [i, item] of cache.frames.entries()) {
+                if (computeCancelRequested) throw new Error('导出已取消');
+                const frame = uploadInfo.gifFrames[i];
+                const fullFrame = uploadInfo.gifFullFrames?.[i];
+                if (fullFrame) drawFullFrameToCanvas(fullFrame, fctx, frameCanvas);
+                else frameRenderer.draw(frame);
 
-            const prevQr = generatedQR;
-            const prevBytes = currentSuffixBytes;
-            const frameQr = createQrFromSnapshot(item.qrSnapshot);
-            if (frameQr) {
-                generatedQR = frameQr;
+                const qr = createQrFromSnapshot(item.qrSnapshot) || generatedQR;
+                paintQR(output, outputCtx, qr, drawnPixels, true, frameCanvas);
+                gif.addFrame(output, { copy: true, delay: item.delay || getGifFrameDelayMs(frame) });
+                setComputeProgress(i + 1, cache.frames.length);
+                if (i % 4 === 0) await cooperativeYield();
             }
-            currentSuffixBytes = item.suffixBytes ? [...item.suffixBytes] : prevBytes;
-            renderQR(true, frameCanvas);
-            generatedQR = prevQr;
-            currentSuffixBytes = prevBytes;
-
-            const delay = item.delay || (fullFrame ? Math.max(10, fullFrame.delay || 10) : getGifFrameDelayMs(frame));
-            gif.addFrame(canvas, { copy: true, delay });
+        } finally {
+            hideComputeOverlay();
         }
-        renderQR(false);
 
-        return await new Promise((resolve) => {
-            gif.on('finished', (blob) => resolve(blob));
-            gif.render();
-        });
+        return await encodeGif(gif);
     }
 
     const frameCanvas = document.createElement('canvas');
@@ -6243,10 +6255,11 @@ async function exportGifBlob() {
     const originalBytes = [...currentSuffixBytes];
     const totalFrames = uploadInfo.gifFrames.length;
     const shouldShowProgress = totalFrames > 20;
+    const previousSuppression = suppressComputeOverlay;
+    suppressComputeOverlay = true;
     if (shouldShowProgress) {
-        showComputeOverlay('计算中...', '正在逐帧计算导出内容', { showFrameProgress: true });
+        showComputeOverlay('计算中...', '正在逐帧计算导出内容');
         setComputeProgress(0, totalFrames);
-        setFrameComputeProgress(0, 1);
     }
 
     try {
@@ -6254,11 +6267,6 @@ async function exportGifBlob() {
             if (computeCancelRequested) {
                 throw new Error('导出已取消');
             }
-            if (shouldShowProgress) {
-                if (computeSubtitle) computeSubtitle.textContent = '正在逐帧计算导出内容';
-                setFrameComputeProgress(0, 1);
-            }
-
             const frame = uploadInfo.gifFrames[idx];
             const fullFrame = uploadInfo.gifFullFrames && uploadInfo.gifFullFrames[idx];
             if (fullFrame) {
@@ -6279,20 +6287,18 @@ async function exportGifBlob() {
             gif.addFrame(canvas, { copy: true, delay });
 
             if (shouldShowProgress) {
-                setFrameComputeProgress(1, 1);
                 setComputeProgress(idx + 1, totalFrames);
+                if (idx % 4 === 0) await cooperativeYield();
             }
         }
     } finally {
+        suppressComputeOverlay = previousSuppression;
         currentSuffixBytes = [...originalBytes];
         updateQR();
         if (shouldShowProgress) hideComputeOverlay();
     }
 
-    return await new Promise((resolve) => {
-        gif.on('finished', (blob) => resolve(blob));
-        gif.render();
-    });
+    return await encodeGif(gif);
 }
 
 function pickWebmRecorderMimeType(hasAudioTrack = true) {
@@ -6537,11 +6543,8 @@ async function exportVideoBlob() {
     await new Promise((resolve) => setTimeout(resolve, 0));
     recorder.start();
 
-    const shouldShowMergeProgress = useAudioClockMode;
-    if (shouldShowMergeProgress) {
-        showComputeOverlay('计算中...', '正在合并音频与视频', { showFrameProgress: false });
-        setComputeProgress(0, totalFrames);
-    }
+    showComputeOverlay('导出中...', useAudioClockMode ? '正在合并音频与视频' : '正在录制视频');
+    setComputeProgress(0, totalFrames, durationEstimate);
 
     try {
         if (useAudioClockMode) {
@@ -6584,16 +6587,7 @@ async function exportVideoBlob() {
                     lastIndex = frameIndex;
                 }
 
-                if (shouldShowMergeProgress) {
-                    const wallRemainSec = Math.max(0, durationEstimate - ((performance.now() - wallStart) / 1000));
-                    const videoRemainSec = Math.max(0, sourceDuration - nowClock);
-                    const remainSec = forceWallClock ? wallRemainSec : videoRemainSec;
-                    setComputeProgress(frameIndex, totalFrames);
-                    if (computeProgressText) {
-                        const pct = Math.round((Math.max(0, Math.min(totalFrames, frameIndex)) / Math.max(1, totalFrames)) * 100);
-                        computeProgressText.textContent = `${pct}% (${frameIndex}/${totalFrames}) · 预计剩余 ${formatDurationHMS(remainSec)}`;
-                    }
-                }
+                setComputeProgress(frameIndex, totalFrames, durationEstimate * (1 - normalized));
 
                 lastClock = Math.max(lastClock, nowClock);
                 const finishedByClock = !forceWallClock && (srcVideo.ended || nowClock >= sourceDuration - 0.03);
@@ -6609,25 +6603,26 @@ async function exportVideoBlob() {
                 }
             }
         } else {
+            let remainingMs = frameDurationMs;
             for (let i = 1; i < totalFrames; i++) {
                 if (computeCancelRequested) {
                     throw new Error('导出已取消');
                 }
-                await new Promise((resolve) => setTimeout(resolve, getFrameDelay(i - 1)));
+                const delay = getFrameDelay(i - 1);
+                await new Promise((resolve) => setTimeout(resolve, delay));
+                remainingMs -= delay;
                 paintFrameByIndex(i);
+                setComputeProgress(i, totalFrames, remainingMs / 1000);
             }
         }
 
         paintFrameByIndex(totalFrames - 1);
-        if (shouldShowMergeProgress) {
-            setComputeProgress(totalFrames, totalFrames);
-        }
         await new Promise((resolve) => setTimeout(resolve, Math.max(100, getFrameDelay(totalFrames - 1))));
+        if (computeCancelRequested) throw new Error('导出已取消');
+        setComputeProgress(totalFrames, totalFrames);
     } finally {
         renderQR(false);
-        if (shouldShowMergeProgress) {
-            hideComputeOverlay();
-        }
+        hideComputeOverlay();
         try { srcVideo.pause(); } catch (_) {}
         try {
             if (typeof recorder.requestData === 'function' && recorder.state === 'recording') {
