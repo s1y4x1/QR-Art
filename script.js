@@ -6105,6 +6105,13 @@ function getOutputExtension(mime) {
 
 async function exportAndDownload() {
     const mime = getOutputMime();
+    // Each export owns its listener so overlapping jobs cannot release each other's guard.
+    const confirmLeave = event => {
+        event.preventDefault();
+        event.returnValue = true;
+    };
+    const animated = mime === 'image/gif' || mime === 'video/webm';
+    if (animated) window.addEventListener('beforeunload', confirmLeave);
     try {
         const blob = await exportCurrentBlob(mime);
         const link = document.createElement('a');
@@ -6116,6 +6123,8 @@ async function exportAndDownload() {
     } catch (e) {
         console.error(e);
         alert('保存失败');
+    } finally {
+        if (animated) window.removeEventListener('beforeunload', confirmLeave);
     }
 }
 
