@@ -2940,11 +2940,12 @@ bindScaleControl(moduleScaleRange, moduleScaleValue, setModuleScalePercent);
     if (allowCoveredFreedomCb) {
         allowCoveredFreedomCb.addEventListener('change', async () => {
             resetSuffix();
+            // Rebuild the editable byte range before sampling the first frame.
+            await updateQR({ skipArtisticPass: true });
             if (shouldDirectAnimatedRecompute()) {
                 await restartDynamicPreviewWithRecompute();
                 return;
             }
-            await updateQR({ skipArtisticPass: true });
             await refitImageAfterQrUpdate(true);
         });
     }
@@ -3928,7 +3929,7 @@ function showComputeOverlay(titleText, subtitleText, options = {}) {
     computeCancelRequested = false;
     progressTiming = {
         start: performance.now(), total: 0, sampled: 0, msPerUnit: 0,
-        lastPaint: -Infinity, lastDetail: -Infinity, showFrameProgress
+        lastPaint: -Infinity, showFrameProgress
     };
     computeOverlay.style.display = 'flex';
     if (computeTitle) computeTitle.textContent = titleText || '计算中...';
@@ -3974,9 +3975,6 @@ function setComputeProgress(done, total, remainingSeconds) {
 
 function setFrameComputeProgress(done, total) {
     if (!progressTiming?.showFrameProgress || !computeFrameProgressBar || !computeFrameProgressText) return;
-    const now = performance.now();
-    if (now - progressTiming.lastDetail < 80) return;
-    progressTiming.lastDetail = now;
     const t = Math.max(1, total || 1);
     const d = Math.max(0, Math.min(t, done || 0));
     const pct = Math.round((d / t) * 100);
@@ -4228,6 +4226,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
                 if (color !== null) setModuleBit(frame.bytes, cell, color);
                 if (!fitEc) continue;
             }
+            if (t !== null && !allowCoveredFreedom) continue;
             if (!editableBitCoord.has(cell.globalBitIndex)) {
                 editableBitCoord.set(cell.globalBitIndex, { r, c });
             }
@@ -4309,7 +4308,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
         }
         const localBits = map => sortBitsByDirection(map.get(row) || []).map(g => g - start);
         const primary = localBits(mutableByBlock);
-        const covered = allowCoveredFreedom ? localBits(coveredMutableByBlock) : [];
+        const covered = localBits(coveredMutableByBlock);
         totalTargets += targets.length;
         totalFreedoms += primary.length + covered.length;
         if (primary.length + covered.length < targets.length) coverageLimited = true;
@@ -4389,7 +4388,7 @@ function fitToScreen() {
     // Apply initial zoom (90% of fit)
     zoomLevel = Math.max(0.1, scale * 0.9);
 }
-function setSuffixUniform(targetColor) { // targetColor: 0=White, 1=Black
+function setSuffixUniform(targetColor, frameSource = null, frameComposited = false) {
     if (!pixelMap) return;
     let checkCoverage = false;
     let imgData = null;
@@ -4405,13 +4404,13 @@ function setSuffixUniform(targetColor) { // targetColor: 0=White, 1=Black
     let imageBoxW = 1;
     let imageBoxH = 1;
 
-    if (previewImg.src && importState.width > 0) {
-        const count = generatedQR ? generatedQR.getModuleCount() : pixelMap.length;
-        const expected = getExpectedCanvasSize(count, previewImg);
+    if ((frameSource || previewImg.src) && importState.width > 0) {
+        const count = pixelMap.length;
+        const expected = getExpectedCanvasSize(count, frameSource || previewImg);
         const displayW = Math.max(1, Math.floor(expected.width * zoomLevel));
         const displayH = Math.max(1, Math.floor(expected.height * zoomLevel));
-        composited = imageLayers.length > 0;
-        const useSource = composited ? buildCompositeCanvas(expected.width, expected.height) : previewImg;
+        composited = frameSource ? frameComposited : imageLayers.length > 0;
+        const useSource = frameSource || (composited ? buildCompositeCanvas(expected.width, expected.height) : previewImg);
         const src = getSourceDimensions(useSource);
         sourceW = src.width;
         sourceH = src.height;
@@ -4847,7 +4846,7 @@ async function updateQR(options = {}) {
                     updateMaskControls();
                 }
                 hasUserEdits = true;
-                setSuffixUniform(lastWhitenMode === 'white' ? 0 : 1);
+                setSuffixUniform(lastWhitenMode === 'white' ? 0 : 1, options.frameSource, options.frameComposited);
                 drawnPixels.clear();
             }
         } finally {
@@ -7670,7 +7669,8 @@ async function applyImport(doSave = true, imageSource = previewImg, forceRecalc 
 
                 if (sampled.covered) {
                     const targetColor = getTargetColorFromLuminance(sampled.luminance);
-                    modifyPixel(r, c, targetColor);
+                    // Only interactive brush strokes need a temporary render override.
+                    setModuleBit(currentSuffixBytes, cell, targetColor);
                     changed = true;
                 }
             }
@@ -7682,11 +7682,7 @@ async function applyImport(doSave = true, imageSource = previewImg, forceRecalc 
         if (directAnimatedRecompute) {
             await restartDynamicPreviewWithRecompute();
         } else {
-            if (skipArtisticPass) {
-                await updateQR({ skipArtisticPass: true });
-            } else {
-                await updateQR();
-            }
+            await updateQR({ skipArtisticPass, frameSource: effectiveSource, frameComposited: composited });
             if (!hasExternalImageSource) {
                 await restartDynamicPreviewWithRecompute();
             }

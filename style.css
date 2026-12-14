@@ -454,6 +454,7 @@ h1 {
 }
 
 .compute-progress-bar-secondary {
+    transition: none;
     background: linear-gradient(90deg, #2563eb 0%, #3b82f6 100%);
 }
 
