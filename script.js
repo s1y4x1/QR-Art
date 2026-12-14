@@ -7099,6 +7099,15 @@ function updateAllLayerOverlays() {
             const rot = basis ? qrRotationDeg : (L.imageRotationDeg || 0);
             ov.style.transformOrigin = 'center center';
             ov.style.transform = rot ? ('rotate(' + rot + 'deg)') : '';
+            const step = Math.round(rot / 45);
+            if (ov.resizeCursorStep !== step) {
+                const cursors = ['ew', 'nwse', 'ns', 'nesw'];
+                const axes = { e: 0, w: 0, nw: 1, se: 1, n: 2, s: 2, ne: 3, sw: 3 };
+                for (const node of ov.querySelectorAll('.resize-handle')) {
+                    node.style.cursor = cursors[(axes[node.dataset.handle] + step) & 3] + '-resize';
+                }
+                ov.resizeCursorStep = step;
+            }
             const rotateHandle = ov.querySelector('.image-rotate-handle');
             if (rotateHandle) {
                 rotateHandle.title = basis ? '拖动旋转二维码' : '拖动旋转图片';
@@ -7305,6 +7314,35 @@ function startImageRotateDrag(e) {
     saveHistory();
 }
 
+function resizeImportBox(start, handle, clientX, clientY) {
+    const { x, y, width, height, cos, sin } = start;
+    const sx = handle.includes('e') ? 1 : handle.includes('w') ? -1 : 0;
+    const sy = handle.includes('s') ? 1 : handle.includes('n') ? -1 : 0;
+    // Inverse-rotate the total pointer displacement into the frame's axes.
+    const dx = clientX - start.clientX;
+    const dy = clientY - start.clientY;
+    const dw = sx * (cos * dx + sin * dy);
+    const dh = sy * (cos * dy - sin * dx);
+    const min = 20;
+    let w = sx ? Math.max(min, width + dw) : width;
+    let h = sy ? Math.max(min, height + dh) : height;
+    if (sx && sy) {
+        // Project onto the diagonal to preserve aspect even at the size limit.
+        const scale = 1 + (width * dw + height * dh) / (width * width + height * height);
+        const clamped = Math.max(scale, min / width, min / height);
+        w = width * clamped;
+        h = height * clamped;
+    }
+    // CSS rotates around the center. Shift it to keep the opposite handle fixed.
+    const u = sx * (w - width) / 2;
+    const v = sy * (h - height) / 2;
+    return {
+        x: x + (width - w) / 2 + cos * u - sin * v,
+        y: y + (height - h) / 2 + sin * u + cos * v,
+        width: w, height: h
+    };
+}
+
 function startImportDrag(e) {
     if (!importState.active || e.target.tagName === 'BUTTON') return;
     
@@ -7315,11 +7353,12 @@ function startImportDrag(e) {
         importState.resizeHandle = e.target.dataset.handle;
         importState.lastX = e.clientX;
         importState.lastY = e.clientY;
-        importState.startW = importState.width;
-        importState.startH = importState.height;
-        importState.startX = importState.x;
-        importState.startY = importState.y;
-        importState.aspect = importState.width / importState.height;
+        const rad = getRotationRad(getImportRotationDeg());
+        const { x, y, width, height } = importState;
+        importState.resizeStart = {
+            x, y, width, height, clientX: e.clientX, clientY: e.clientY,
+            cos: Math.cos(rad), sin: Math.sin(rad)
+        };
         importState.lastMoveDx = 0;
         importState.lastMoveDy = 0;
         const visualRect = getImportVisualRect();
@@ -7385,76 +7424,9 @@ function moveImportDrag(e) {
         const dy = e.clientY - importState.lastY;
         importState.lastMoveDx = dx;
         importState.lastMoveDy = dy;
-        const h = importState.resizeHandle;
-        
-        const isCorner = ['nw','ne','sw','se'].includes(h);
-        
-        let newX = importState.x;
-        let newY = importState.y;
-        let newW = importState.width;
-        let newH = importState.height;
-        
-        // Edge Resizing (Free)
-        if (!isCorner) {
-            if (h === 'e') newW += dx;
-            if (h === 'w') { newW -= dx; newX += dx; }
-            if (h === 's') newH += dy;
-            if (h === 'n') { newH -= dy; newY += dy; }
-        } 
-        // Corner Resizing (Fixed Aspect)
-        else {
-            const dominantX = Math.abs(dx) >= Math.abs(dy);
-            if (h === 'se') {
-                if (dominantX) {
-                    newW += dx;
-                    newH = newW / importState.aspect;
-                } else {
-                    newH += dy;
-                    newW = newH * importState.aspect;
-                }
-            } else if (h === 'sw') {
-                if (dominantX) {
-                    newW -= dx;
-                    newX += dx;
-                    newH = newW / importState.aspect;
-                } else {
-                    newH += dy;
-                    newW = newH * importState.aspect;
-                    newX = importState.x + (importState.width - newW);
-                }
-            } else if (h === 'ne') {
-                if (dominantX) {
-                    newW += dx;
-                    newH = newW / importState.aspect;
-                    newY = importState.y + (importState.height - newH);
-                } else {
-                    newH -= dy;
-                    newY += dy;
-                    newW = newH * importState.aspect;
-                }
-            } else if (h === 'nw') {
-                if (dominantX) {
-                    newW -= dx;
-                    newX += dx;
-                    newH = newW / importState.aspect;
-                    newY = importState.y + (importState.height - newH);
-                } else {
-                    newH -= dy;
-                    newY += dy;
-                    newW = newH * importState.aspect;
-                    newX = importState.x + (importState.width - newW);
-                }
-            }
-        }
-        
-        // Minimum size limit
-        if (newW < 20) newW = 20;
-        if (newH < 20) newH = 20;
-
-        importState.width = newW;
-        importState.height = newH;
-        importState.x = newX;
-        importState.y = newY;
+        Object.assign(importState, resizeImportBox(
+            importState.resizeStart, importState.resizeHandle, e.clientX, e.clientY
+        ));
         
         importState.lastX = e.clientX;
         importState.lastY = e.clientY;
@@ -7507,6 +7479,7 @@ function endImportDrag() {
     importState.isRotating = false;
     importState.rotationTarget = null;
     importState.resizeHandle = null;
+    importState.resizeStart = null;
     importState.lastMoveDx = 0;
     importState.lastMoveDy = 0;
     clearDeleteZones();
