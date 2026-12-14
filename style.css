@@ -407,6 +407,8 @@ h1 {
 }
 
 .compute-card {
+    max-height: 90vh;
+    overflow-y: auto;
     width: min(420px, calc(100vw - 40px));
     background: #ffffff;
     border-radius: 12px;

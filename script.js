@@ -682,8 +682,7 @@ async function processVideoFramesForPreview(reason = '正在处理视频帧', op
     uploadInfo.videoDuration = duration;
     const totalFrames = Math.max(1, Math.ceil(duration * fps));
     const delay = Math.max(10, Math.round(1000 / fps));
-    const shouldShowProgress = forExport ? true : (artisticOn && totalFrames > 20);
-    const showFrameProgress = forExport ? artisticOn : (artisticOn && totalFrames > 20);
+    const shouldShowProgress = forExport;
 
     const frameCanvas = document.createElement('canvas');
     frameCanvas.width = width;
@@ -698,77 +697,46 @@ async function processVideoFramesForPreview(reason = '正在处理视频帧', op
         }
     }
 
-    const frames = [];
-    const originalBytes = [...currentSuffixBytes];
-    computeCancelRequested = false;
-    suppressComputeOverlay = shouldShowProgress || artisticOn;
     const frameEpsilon = 1 / Math.max(120, fps * 4);
-    if (shouldShowProgress) {
-        showComputeOverlay('计算中...', reason, { showFrameProgress });
-        setComputeProgress(0, totalFrames);
-        if (showFrameProgress) {
-            setFrameComputeProgress(0, 1);
-        }
+    const readFrame = async i => {
+        const target = Math.min(Math.max(0, duration - frameEpsilon), i / fps);
+        const first = i === 0 && firstFrameImage;
+        if (!first) await seekVideo(video, target);
+        fctx.clearRect(0, 0, width, height);
+        fctx.drawImage(first || video, 0, 0, width, height);
+        return { source: frameCanvas, timeSec: first ? 0 : Number(video.currentTime) || target, delay };
+    };
+
+    if (artisticOn) {
+        const frames = await fitAnimationFrames(totalFrames, reason, readFrame, { video: true, forExport });
+        if (!frames) return null;
+        animatedArtCache = { key: cacheKey, frames };
+        return animatedArtCache;
     }
 
+    const frames = [];
+    const originalBytes = currentSuffixBytes.slice();
+    computeCancelRequested = false;
+    suppressComputeOverlay = shouldShowProgress;
+    if (shouldShowProgress) showComputeOverlay('计算中...', reason);
     try {
-        try { video.pause(); } catch (_) {}
-
         for (let i = 0; i < totalFrames; i++) {
+            const { timeSec } = await readFrame(i);
             if (computeCancelRequested) return null;
-            if (shouldShowProgress && showFrameProgress) setFrameComputeProgress(0, 1);
-
-            let capturedTime = 0;
-            if (i === 0 && firstFrameImage) {
-                fctx.clearRect(0, 0, width, height);
-                fctx.drawImage(firstFrameImage, 0, 0, width, height);
-                capturedTime = 0;
-            } else {
-                const targetTime = Math.min(Math.max(0, duration - frameEpsilon), i / fps);
-                await seekVideo(video, targetTime);
-
-                if (computeCancelRequested) return null;
-                fctx.clearRect(0, 0, width, height);
-                fctx.drawImage(video, 0, 0, width, height);
-                capturedTime = Math.min(duration, Math.max(0, Number(video.currentTime) || targetTime));
-            }
-
-            if (artisticOn) {
-                animatedFrameProgressContext = { frameIndex: i, totalFrames };
-                await processSingleFrameCanvas(frameCanvas, forExport);
-                animatedFrameProgressContext = null;
-            } else {
-                currentSuffixBytes = [...originalBytes];
-                if (lastWhitenMode === 'white') {
-                    setSuffixUniform(0);
-                } else if (lastWhitenMode === 'black') {
-                    setSuffixUniform(1);
-                }
-                await applyImport(false, frameCanvas, false, { skipArtisticPass: true });
-                renderQR(forExport, frameCanvas);
-            }
-            if (computeCancelRequested) return null;
+            currentSuffixBytes = originalBytes.slice();
+            if (lastWhitenMode !== 'none') setSuffixUniform(lastWhitenMode === 'black' ? 1 : 0, frameCanvas);
+            await applyImport(false, frameCanvas, false, { skipArtisticPass: true });
+            renderQR(forExport, frameCanvas);
             frames.push({
                 imageData: ctx.getImageData(0, 0, canvas.width, canvas.height),
-                delay,
-                timeSec: capturedTime,
-                artisticStats: lastArtisticSolveStats ? { ...lastArtisticSolveStats } : null
+                delay, timeSec, artisticStats: null
             });
-
-            if (shouldShowProgress) {
-                if (showFrameProgress) {
-                    setFrameComputeProgress(1, 1);
-                }
-                setComputeProgress(i + 1, totalFrames);
-            }
+            if (shouldShowProgress) setComputeProgress(i + 1, totalFrames);
         }
-
         animatedArtCache = { key: cacheKey, frames };
         return animatedArtCache;
     } finally {
-        try { video.pause(); } catch (_) {}
-        currentSuffixBytes = [...originalBytes];
-        animatedFrameProgressContext = null;
+        currentSuffixBytes = originalBytes;
         suppressComputeOverlay = false;
         renderQR(false);
         if (shouldShowProgress) hideComputeOverlay();
@@ -878,6 +846,110 @@ function createQrFromSnapshot(snapshot) {
     };
 }
 
+function createFrameProgressRows(count) {
+    const group = document.createElement('div');
+    group.className = 'frame-progress-list';
+    computeFrameProgressGroup.replaceChildren(group);
+    const rows = Array.from({ length: count }, () => {
+        const row = document.createElement('div');
+        row.innerHTML = '<div class="compute-progress-label"></div>' +
+            '<div class="compute-progress-wrap compute-progress-wrap-secondary">' +
+            '<div class="compute-progress-bar compute-progress-bar-secondary"></div></div>';
+        group.appendChild(row);
+        return { row, label: row.firstElementChild, bar: row.querySelector('.compute-progress-bar') };
+    });
+    return {
+        group,
+        update(slot, index, text, fraction) {
+            const { label, bar } = rows[slot];
+            label.textContent = `第 ${index + 1} 帧 · ${text}`;
+            bar.style.width = (fraction * 100) + '%';
+        },
+        resize(active) {
+            rows.forEach(({ row }, i) => { row.hidden = i >= active; });
+        }
+    };
+}
+
+// Decode in order (GIF disposal and video seeking are stateful), then solve
+// independent frames concurrently. Only one batch of source canvases is held.
+async function fitAnimationFrames(total, reason, readFrame, { video = false, forExport = false } = {}) {
+    const runId = ++qrComputeRunId;
+    let stopped = false;
+    const canceled = () => stopped || computeCancelRequested || runId !== qrComputeRunId;
+    const baseline = currentSuffixBytes.slice();
+    const fill = lastWhitenMode === 'white' ? 0 : lastWhitenMode === 'black' ? 1 : null;
+    const type = (pixelMap.length - 17) / 4;
+    const mask = lastState.mask;
+    const pad = padFreedomModeActive;
+    const limit = Math.min(total, solveEcBlocks.frameLimit());
+    const frames = new Array(total);
+    const output = document.createElement('canvas');
+    const outputCtx = output.getContext('2d', { willReadFrequently: true });
+    showComputeOverlay('计算中...', reason);
+    const timing = progressTiming;
+    const progress = createFrameProgressRows(limit);
+    setComputeProgress(0, total);
+    let completed = 0;
+    try {
+        for (let start = 0; start < total;) {
+            const size = Math.min(limit, solveEcBlocks.frameLimit(), total - start);
+            progress.resize(size);
+            const batch = [];
+            for (let slot = 0; slot < size; slot++) {
+                progress.update(slot, start + slot, '等待取帧', 0);
+            }
+            for (let slot = 0; slot < size; slot++) {
+                if (canceled()) return null;
+                const index = start + slot;
+                const { source, composite, delay, timeSec } = await readFrame(index);
+                if (canceled()) return null;
+                // The decoder reuses its canvas. Snapshot before advancing.
+                const image = composite || document.createElement('canvas');
+                if (!composite) {
+                    image.width = source.width;
+                    image.height = source.height;
+                    image.getContext('2d').drawImage(source, 0, 0);
+                }
+                batch.push({ image, index, delay, timeSec, composited: !!composite });
+                progress.update(slot, index, '等待拟合', 0);
+            }
+            await Promise.all(batch.map(async ({ image, index, delay, timeSec, composited }, slot) => {
+                const frame = { bytes: baseline.slice(), fill, source: image, composited };
+                progress.update(slot, index, '采样中', 0);
+                const result = await optimizeSuffixForArtisticMode(type, mask, false, pad, {
+                    frame, isCanceled: canceled, parallelFrame: true,
+                    onProgress(done, count) {
+                        progress.update(slot, index, `纠错块 ${done}/${count} · ${Math.floor(100 * done / count)}%`, done / count);
+                    }
+                });
+                if (result.canceled || canceled()) return;
+                const qr = encodeArtwork(frame.bytes, type, mask, false, pad);
+                const item = { delay, timeSec, artisticStats: result.stats };
+                if (video) {
+                    paintQR(output, outputCtx, qr, new Map(), forExport, image, composited);
+                    item.imageData = outputCtx.getImageData(0, 0, output.width, output.height);
+                } else {
+                    item.qrSnapshot = snapshotQrDarkMatrix(qr);
+                    item.suffixBytes = frame.bytes;
+                }
+                frames[index] = item;
+                const blocks = result.stats?.blockCount;
+                progress.update(slot, index, blocks ? `已完成 · 纠错块 ${blocks}/${blocks}` : '已完成 · 无纠错目标', 1);
+                setComputeProgress(++completed, total);
+            }));
+            if (canceled()) return null;
+            start += size;
+            if (completed < total) await cooperativeYield();
+        }
+        return frames;
+    } finally {
+        stopped = true;
+        progress.group.remove();
+        if (progressTiming === timing) hideComputeOverlay();
+    }
+}
+
 async function processAnimatedFramesForArt(reason = '正在处理动图帧') {
     if (!uploadInfo || !uploadInfo.isAnimated || !uploadInfo.gifFrames || !uploadInfo.gifFrames.length) return null;
     if (!currentSuffixBytes.length) await updateQR({ skipArtisticPass: true });
@@ -896,75 +968,16 @@ async function processAnimatedFramesForArt(reason = '正在处理动图帧') {
     const frameRenderer = createGifFrameRenderer(fctx, frameCanvas);
     frameRenderer.reset();
 
-    const originalBytes = [...currentSuffixBytes];
-    const originalQrSnapshot = snapshotQrDarkMatrix(generatedQR);
-    const frames = [];
-    computeCancelRequested = false;
-    showComputeOverlay('计算中...', reason, { showFrameProgress: true });
-    setComputeProgress(0, totalFrames);
-    setFrameComputeProgress(0, 1);
-
-    suppressComputeOverlay = true;
-    try {
-        for (let idx = 0; idx < totalFrames; idx++) {
-            if (computeCancelRequested) return null;
-            setFrameComputeProgress(0, 1);
-
-            const frame = uploadInfo.gifFrames[idx];
-            const fullFrame = uploadInfo.gifFullFrames && uploadInfo.gifFullFrames[idx];
-            if (fullFrame) {
-                drawFullFrameToCanvas(fullFrame, fctx, frameCanvas);
-            } else {
-                frameRenderer.draw(frame);
-            }
-
-            currentSuffixBytes = [...originalBytes];
-            if (lastWhitenMode === 'white') {
-                setSuffixUniform(0);
-            } else if (lastWhitenMode === 'black') {
-                setSuffixUniform(1);
-            }
-
-            animatedFrameProgressContext = { frameIndex: idx, totalFrames };
-            optimizationImageSourceOverride = frameCanvas;
-            await applyImport(false, frameCanvas, true);
-            if (computeCancelRequested) return null;
-
-            const frameStats = lastArtisticSolveStats
-                ? {
-                    ...lastArtisticSolveStats,
-                    hasTargets: !!lastArtisticSolveStats.hasTargets,
-                    remainingMismatch: Number(lastArtisticSolveStats.remainingMismatch || 0),
-                    totalTargets: Number(lastArtisticSolveStats.totalTargets || 0),
-                    coveredFreedomUsed: Number(lastArtisticSolveStats.coveredFreedomUsed || 0)
-                }
-                : null;
-
-            frames.push({
-                suffixBytes: [...currentSuffixBytes],
-                qrSnapshot: snapshotQrDarkMatrix(generatedQR),
-                artisticStats: frameStats,
-                delay: fullFrame ? Math.max(10, fullFrame.delay || 10) : getGifFrameDelayMs(frame)
-            });
-            setComputeProgress(idx + 1, totalFrames);
-            setFrameComputeProgress(1, 1);
-            animatedFrameProgressContext = null;
-        }
-
-        animatedArtCache = { key: cacheKey, frames };
-        return animatedArtCache;
-    } finally {
-        optimizationImageSourceOverride = null;
-        suppressComputeOverlay = false;
-        animatedFrameProgressContext = null;
-        currentSuffixBytes = [...originalBytes];
-        const restoredQr = createQrFromSnapshot(originalQrSnapshot);
-        if (restoredQr) {
-            generatedQR = restoredQr;
-        }
-        renderQR(false);
-        hideComputeOverlay();
-    }
+    const frames = await fitAnimationFrames(totalFrames, reason, idx => {
+        const frame = uploadInfo.gifFrames[idx];
+        const full = uploadInfo.gifFullFrames?.[idx];
+        if (full) drawFullFrameToCanvas(full, fctx, frameCanvas);
+        else frameRenderer.draw(frame);
+        return { source: frameCanvas, delay: full ? Math.max(10, full.delay || 10) : getGifFrameDelayMs(frame) };
+    });
+    if (!frames) return null;
+    animatedArtCache = { key: cacheKey, frames };
+    return animatedArtCache;
 }
 
 function startCachedGifPreview(cache, token = previewSessionToken) {
@@ -1164,8 +1177,6 @@ const computeSubtitle = document.getElementById('compute-subtitle');
 const computeProgressBar = document.getElementById('compute-progress-bar');
 const computeProgressText = document.getElementById('compute-progress-text');
 const computeFrameProgressGroup = document.getElementById('compute-frame-progress-group');
-const computeFrameProgressBar = document.getElementById('compute-frame-progress-bar');
-const computeFrameProgressText = document.getElementById('compute-frame-progress-text');
 const computeCancelBtn = document.getElementById('compute-cancel-btn');
 const eccSelect = document.getElementById('ecc-level');
 const verRange = document.getElementById('version-range');
@@ -1264,7 +1275,6 @@ let suppressComputeOverlay = false;
 let padFreedomModeActive = false;
 let dynamicPreviewRestartNonce = 0;
 let progressTiming = null;
-let animatedFrameProgressContext = null;
 
 function isImageBasisMode() {
     return !!(imageBasisCb && !imageBasisCb.disabled && imageBasisCb.checked && hasImageUpload);
@@ -3893,27 +3903,19 @@ function formatDurationHMS(totalSeconds) {
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function formatProgressCount(value) {
-    if (Number.isInteger(value)) return `${value}`;
-    return `${Math.round(value * 10) / 10}`;
-}
-
-function showComputeOverlay(titleText, subtitleText, options = {}) {
+function showComputeOverlay(titleText, subtitleText) {
     if (!computeOverlay) return;
-    const showFrameProgress = !!options.showFrameProgress;
     computeCancelRequested = false;
     progressTiming = {
         start: performance.now(), total: 0, sampled: 0, msPerUnit: 0,
-        lastPaint: -Infinity, showFrameProgress
+        lastPaint: -Infinity
     };
     computeOverlay.style.display = 'flex';
     if (computeTitle) computeTitle.textContent = titleText || '计算中...';
     if (computeSubtitle) computeSubtitle.textContent = subtitleText || '正在处理';
     if (computeProgressBar) computeProgressBar.style.width = '0%';
     if (computeProgressText) computeProgressText.textContent = '0% (0/1) · 本阶段预计剩余 --:--';
-    if (computeFrameProgressGroup) computeFrameProgressGroup.style.display = showFrameProgress ? 'block' : 'none';
-    if (computeFrameProgressBar) computeFrameProgressBar.style.width = '0%';
-    if (computeFrameProgressText) computeFrameProgressText.textContent = '0% (0/1)';
+    computeFrameProgressGroup.replaceChildren();
 }
 
 function setComputeProgress(done, total, remainingSeconds) {
@@ -3946,15 +3948,6 @@ function setComputeProgress(done, total, remainingSeconds) {
     const eta = d === t ? '00:00' : seconds === null ? '--:--' : formatDurationHMS(Math.max(1, Math.ceil(seconds)));
     computeProgressBar.style.width = `${pct}%`;
     computeProgressText.textContent = `${pct}% (${Math.floor(d)}/${t}) · 本阶段预计剩余 ${eta}`;
-}
-
-function setFrameComputeProgress(done, total) {
-    if (!progressTiming?.showFrameProgress || !computeFrameProgressBar || !computeFrameProgressText) return;
-    const t = Math.max(1, total || 1);
-    const d = Math.max(0, Math.min(t, done || 0));
-    const pct = Math.round((d / t) * 100);
-    computeFrameProgressBar.style.width = `${pct}%`;
-    computeFrameProgressText.textContent = `${pct}% (${formatProgressCount(d)}/${formatProgressCount(t)})`;
 }
 
 function hideComputeOverlay() {
@@ -4069,9 +4062,9 @@ function createQrFromSuffix(typeNumber, mask, hasSeparator, suffixStr, padBytes 
 async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator, usePadFreedomMode = false, options = {}) {
     const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     const isCanceled = typeof options.isCanceled === 'function' ? options.isCanceled : (() => false);
-    // A clipboard frame owns its bytes and composite, independent of playback.
+    // Clipboard and animation jobs own their bytes independently of playback.
     const frame = options.frame;
-    const sourceImage = frame?.composite || optimizationImageSourceOverride || previewImg;
+    const sourceImage = frame?.source || optimizationImageSourceOverride || previewImg;
     if (!pixelMap || !sourceImage || !importState.active) {
         if (!frame) lastArtisticSolveStats = null;
         return { canceled: false };
@@ -4101,8 +4094,8 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
 
     // With multiple layers (no per-frame override), composite all layers into
     // the evaluation canvas so targets follow the topmost layer's pixels.
-    const composited = !!frame || (!optimizationImageSourceOverride && imageLayers.length > 0);
-    const solveSource = frame ? frame.composite : composited
+    const composited = frame ? frame.composited : (!optimizationImageSourceOverride && imageLayers.length > 0);
+    const solveSource = frame ? frame.source : composited
         ? buildCompositeCanvas(evalCanvasW, evalCanvasH)
         : sourceImage;
 
@@ -4219,14 +4212,14 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     }
 
     if (!ecTargetsByBlock.size) {
-        if (frame) return { canceled: false };
-        lastArtisticSolveStats = {
+        const stats = {
             hasTargets: false,
             totalTargets: 0,
             remainingMismatch: 0,
             coverageLimited: false
         };
-        return { canceled: false };
+        if (!frame) lastArtisticSolveStats = stats;
+        return { canceled: false, stats };
     }
 
     const getBitCoord = (g) => editableBitCoord.get(g) || null;
@@ -4293,7 +4286,11 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
         });
     }
 
-    const results = await solveEcBlocks(jobs, isCanceled, onProgress);
+    // Let all synchronous samplers in batch.map finish before dispatching
+    // the worker jobs together, including for small, fast-to-solve frames.
+    if (options.parallelFrame) await Promise.resolve();
+    const solve = options.parallelFrame ? solveEcBlocks.frame : solveEcBlocks;
+    const results = await solve(jobs, isCanceled, onProgress);
     if (!results || isCanceled()) return { canceled: true };
     let remainingMismatch = 0, coveredFreedomUsed = 0, globalGreedyUsed = 0;
     let unusedEditableBits = totalFreedoms;
@@ -4309,13 +4306,15 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
             work[g >>> 3] ^= 128 >>> (g & 7);
         }
     }
-    if (frame) return { canceled: false, mask: base.maskPattern };
-    currentSuffixBytes = work;
-    lastArtisticSolveStats = {
-        hasTargets: true, totalTargets, remainingMismatch, coveredFreedomUsed,
+    const stats = {
+        hasTargets: true, blockCount: jobs.length, totalTargets, remainingMismatch, coveredFreedomUsed,
         globalGreedyUsed, unusedEditableBits, coverageLimited
     };
-    return { canceled: false, mask: base.maskPattern };
+    if (!frame) {
+        currentSuffixBytes = work;
+        lastArtisticSolveStats = stats;
+    }
+    return { canceled: false, mask: base.maskPattern, stats };
 }
 
 function encodeArtwork(bytes, type, mask, separator, padMode) {
@@ -4834,21 +4833,7 @@ async function updateQR(options = {}) {
         if (!suppressComputeOverlay && computeSubtitle) computeSubtitle.textContent = '正在拟合纠错码区';
         try {
             const result = await optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator, usePadFreedomMode, {
-                onProgress: (done, total) => {
-                    if (suppressComputeOverlay) {
-                        setFrameComputeProgress(done, total);
-                        if (animatedFrameProgressContext && animatedFrameProgressContext.totalFrames > 0) {
-                            const t = Math.max(1, total || 1);
-                            const d = Math.max(0, Math.min(t, done || 0));
-                            // The outer loop reports completion after rendering the frame.
-                            if (d < t) setComputeProgress(animatedFrameProgressContext.frameIndex + d / t,
-                                animatedFrameProgressContext.totalFrames);
-                        }
-                    } else {
-                        setComputeProgress(done, total);
-                        setFrameComputeProgress(done, total);
-                    }
-                },
+                onProgress: suppressComputeOverlay ? null : setComputeProgress,
                 isCanceled: () => computeCancelRequested || runId !== qrComputeRunId
             });
             if (result && result.canceled) {
@@ -4858,7 +4843,6 @@ async function updateQR(options = {}) {
             if (result.mask !== undefined && !isNoMask) maskForMake = result.mask;
             if (!suppressComputeOverlay) {
                 setComputeProgress(100, 100);
-                setFrameComputeProgress(100, 100);
             }
         } finally {
             if (!suppressComputeOverlay) hideComputeOverlay();
@@ -5731,7 +5715,8 @@ async function firstFramePng() {
         uploadInfo?.firstFrameUrl ? loadImageFromUrl(uploadInfo.firstFrameUrl) : img
     ));
     const frame = {
-        composite: buildCompositeCanvas(canvas.width, canvas.height, sources),
+        source: buildCompositeCanvas(canvas.width, canvas.height, sources),
+        composited: true,
         bytes: currentSuffixBytes.slice(),
         fill: lastWhitenMode === 'white' ? 0 : lastWhitenMode === 'black' ? 1 : null
     };
@@ -5740,7 +5725,7 @@ async function firstFramePng() {
     await optimizeSuffixForArtisticMode(type, mask, false, padFreedomModeActive, { frame });
     const qr = encodeArtwork(frame.bytes, type, mask, false, padFreedomModeActive);
     const output = document.createElement('canvas');
-    paintQR(output, output.getContext('2d'), qr, new Map(), true, frame.composite, true, 'image/png');
+    paintQR(output, output.getContext('2d'), qr, new Map(), true, frame.source, true, 'image/png');
     return new Promise((resolve, reject) => {
         output.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG encoding failed')), 'image/png');
     });
@@ -5953,22 +5938,33 @@ async function exportMultiLayerAnimated(mime) {
     }
 
     const isWebm = mime === 'video/webm';
+    const buildCompositeAt = (t) => {
+        const override = imageLayers.map((_L, i) => getLayerFrameAt(frameCaches[i], t));
+        return buildCompositeCanvas(canvas.width, canvas.height, override);
+    };
+    let fitted = null;
+    if (artisticModeCb.checked) {
+        fitted = await fitAnimationFrames(totalSegs, '正在拟合多图层纠错码区', index => ({
+            composite: buildCompositeAt(timeline[index])
+        }));
+        if (!fitted) throw new Error('导出已取消');
+    }
     const showProgress = totalSegs > 20;
     const previousSuppression = suppressComputeOverlay;
     suppressComputeOverlay = true;
-    const originalBytes = [...currentSuffixBytes];
+    const originalBytes = currentSuffixBytes.slice();
     if (showProgress) {
         showComputeOverlay('计算中...', '正在逐帧计算导出内容');
         setComputeProgress(0, totalSegs);
     }
 
-    const buildCompositeAt = (t) => {
-        const override = imageLayers.map((_L, i) => getLayerFrameAt(frameCaches[i], t));
-        return buildCompositeCanvas(canvas.width, canvas.height, override);
-    };
-
-    const renderSegment = async (t) => {
-        const composite = buildCompositeAt(t);
+    const renderSegment = async (index) => {
+        const composite = buildCompositeAt(timeline[index]);
+        if (fitted) {
+            const qr = createQrFromSnapshot(fitted[index].qrSnapshot);
+            paintQR(canvas, ctx, qr, new Map(), true, composite, true);
+            return;
+        }
         currentSuffixBytes = [...originalBytes];
         if (lastWhitenMode === 'white') {
             setSuffixUniform(0);
@@ -6004,8 +6000,10 @@ async function exportMultiLayerAnimated(mime) {
             recorder.start();
             for (let s = 0; s < totalSegs; s++) {
                 if (computeCancelRequested) throw new Error('导出已取消');
-                await renderSegment(timeline[s + 1]);
-                paint(timeline[s + 1]);
+                if (s > 0) {
+                    await renderSegment(s);
+                    paint(timeline[s]);
+                }
                 const delay = Math.max(10, timeline[s + 1] - timeline[s]);
                 await new Promise((resolve) => setTimeout(resolve, Math.min(500, delay)));
                 if (showProgress) {
@@ -6021,7 +6019,7 @@ async function exportMultiLayerAnimated(mime) {
 
         for (let s = 0; s < totalSegs; s++) {
             if (computeCancelRequested) throw new Error('导出已取消');
-            await renderSegment(timeline[s]);
+            await renderSegment(s);
             const delay = Math.max(10, timeline[s + 1] - timeline[s]);
             gif.addFrame(canvas, { copy: true, delay });
             if (showProgress) {
@@ -6035,7 +6033,8 @@ async function exportMultiLayerAnimated(mime) {
         suppressComputeOverlay = previousSuppression;
         currentSuffixBytes = [...originalBytes];
         if (showProgress) hideComputeOverlay();
-        updateQR();
+        if (fitted) renderQR(false);
+        else updateQR();
     }
 }
 
@@ -6128,26 +6127,16 @@ class ProgressGif extends (window.GIF || class {}) {
     spawnWorkers() {
         const count = super.spawnWorkers();
         const stages = ['读取像素', '生成调色板', '映射颜色', '压缩帧', '已完成'];
-        const group = document.createElement('div');
-        group.id = 'parallel-frame-progress';
-        computeFrameProgressGroup.after(group);
-        this.progressGroup = group;
-        for (const worker of this.freeWorkers) {
-            const row = document.createElement('div');
-            row.innerHTML = '<div class="compute-progress-label"></div>' +
-                '<div class="compute-progress-wrap compute-progress-wrap-secondary">' +
-                '<div class="compute-progress-bar compute-progress-bar-secondary"></div></div>';
-            group.appendChild(row);
-            const label = row.firstElementChild;
-            const bar = row.querySelector('.compute-progress-bar');
+        const progress = createFrameProgressRows(count);
+        this.progressGroup = progress.group;
+        for (const [slot, worker] of this.freeWorkers.entries()) {
             const finished = worker.onmessage;
-            let frameNumber;
+            let frameIndex;
             worker.onmessage = event => {
                 const { gifStage, index } = event.data;
-                if (index !== undefined) frameNumber = index + 1;
+                if (index !== undefined) frameIndex = index;
                 const stage = gifStage ?? stages.length - 1;
-                label.textContent = `第 ${frameNumber} 帧 · ${stages[stage]}（${stage}/4）`;
-                bar.style.width = (stage / (stages.length - 1) * 100) + '%';
+                progress.update(slot, frameIndex, stages[stage] + '（' + stage + '/4）', stage / (stages.length - 1));
                 if (gifStage === undefined) finished.call(worker, event);
             };
         }
