@@ -462,7 +462,8 @@ function setStaticGifPreview() {
         const firstFrame = uploadInfo.gifFrames[0];
         renderer.draw(firstFrame);
     }
-    previewImg.src = gifPreviewCanvas.toDataURL('image/png');
+    uploadInfo.firstFrameUrl = gifPreviewCanvas.toDataURL('image/png');
+    previewImg.src = uploadInfo.firstFrameUrl;
 }
 
 async function startVideoPreview(token = previewSessionToken) {
@@ -1737,10 +1738,6 @@ function drawStyledModuleOn(drawCtx, x, y, w, h, style, color) {
         return;
     }
     drawCtx.fillRect(x, y, w, h);
-}
-
-function drawStyledModule(x, y, w, h, style, color) {
-    drawStyledModuleOn(ctx, x, y, w, h, style, color);
 }
 
 function drawBullseye(drawCtx, cx, cy, moduleSize, outerModules, innerModules, coreModules, fgColor, bgColor) {
@@ -4103,14 +4100,16 @@ function createQrFromSuffix(typeNumber, mask, hasSeparator, suffixStr, padBytes 
 async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator, usePadFreedomMode = false, options = {}) {
     const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     const isCanceled = typeof options.isCanceled === 'function' ? options.isCanceled : (() => false);
-    const sourceImage = optimizationImageSourceOverride || previewImg;
+    // A clipboard frame owns its bytes and composite, independent of playback.
+    const frame = options.frame;
+    const sourceImage = frame?.composite || optimizationImageSourceOverride || previewImg;
     if (!pixelMap || !sourceImage || !importState.active) {
-        lastArtisticSolveStats = null;
+        if (!frame) lastArtisticSolveStats = null;
         return { canceled: false };
     }
     const src = getSourceDimensions(sourceImage);
     if (src.width <= 0 || src.height <= 0) {
-        lastArtisticSolveStats = null;
+        if (!frame) lastArtisticSolveStats = null;
         return { canceled: false };
     }
 
@@ -4133,8 +4132,8 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
 
     // With multiple layers (no per-frame override), composite all layers into
     // the evaluation canvas so targets follow the topmost layer's pixels.
-    const composited = !optimizationImageSourceOverride && imageLayers.length > 0;
-    const solveSource = composited
+    const composited = !!frame || (!optimizationImageSourceOverride && imageLayers.length > 0);
+    const solveSource = frame ? frame.composite : composited
         ? buildCompositeCanvas(evalCanvasW, evalCanvasH)
         : sourceImage;
 
@@ -4211,12 +4210,14 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     const ecTargetsByBlock = new Map();
     const editableBitCoord = new Map();
     const count = moduleCount;
+    const fitEc = !frame || artisticModeCb.checked;
 
     for (let r = 0; r < count; r++) {
         for (let c = 0; c < count; c++) {
             const cell = pixelMap[r] ? pixelMap[r][c] : null;
             if (!cell) continue;
             if (cell.type === 'ec' && !isFormatInfoCell(r, c, count)) {
+                if (!fitEc) continue;
                 const t = targetAt(r, c);
                 if (t !== null && Number.isFinite(cell.ecBlockRow) && cell.ecBlockRow >= 0) {
                     if (!ecTargetsByBlock.has(cell.ecBlockRow)) ecTargetsByBlock.set(cell.ecBlockRow, []);
@@ -4225,10 +4226,15 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
                 continue;
             }
             if (!isEditableDataCell(cell)) continue;
+            const t = targetAt(r, c);
+            if (frame) {
+                const color = t ?? frame.fill;
+                if (color !== null) setModuleBit(frame.bytes, cell, color);
+                if (!fitEc) continue;
+            }
             if (!editableBitCoord.has(cell.globalBitIndex)) {
                 editableBitCoord.set(cell.globalBitIndex, { r, c });
             }
-            const t = targetAt(r, c);
             const byteIndex = Math.floor(cell.globalBitIndex / 8);
             const blockRow = dataByteBlockRow[byteIndex];
             if (!Number.isFinite(blockRow)) continue;
@@ -4243,6 +4249,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     }
 
     if (!ecTargetsByBlock.size) {
+        if (frame) return { canceled: false };
         lastArtisticSolveStats = {
             hasTargets: false,
             totalTargets: 0,
@@ -4279,7 +4286,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     };
 
     // A fixed mask cancels out of every XOR delta. Only the baseline needs it.
-    const work = currentSuffixBytes.slice();
+    const work = frame ? frame.bytes : currentSuffixBytes.slice();
     const base = encodeArtwork(work, typeNumber, evalMask, hasSeparator, usePadFreedomMode);
     const unmask = maskPattern === -2 ? qrcode.QRUtil.getMaskFunction(base.maskPattern) : null;
     const blocks = qrcode.QRRSBlock.getRSBlocks(typeNumber, qrcode.QRErrorCorrectionLevel[eccLevel]);
@@ -4332,6 +4339,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
             work[g >>> 3] ^= 128 >>> (g & 7);
         }
     }
+    if (frame) return { canceled: false, mask: base.maskPattern };
     currentSuffixBytes = work;
     lastArtisticSolveStats = {
         hasTargets: true, totalTargets, remainingMismatch, coveredFreedomUsed,
@@ -4907,6 +4915,10 @@ function drawGrid(type, mask, hasSeparator, padMode) {
 }
 
 function renderQR(isExport, imageOverride, forceCompositeSource, exportMime) {
+    paintQR(canvas, ctx, generatedQR, drawnPixels, isExport, imageOverride, forceCompositeSource, exportMime);
+}
+
+function paintQR(canvas, ctx, generatedQR, drawnPixels, isExport, imageOverride, forceCompositeSource, exportMime) {
     if (!generatedQR) return;
     const count = generatedQR.getModuleCount();
     const baseSize = (count + 2 * qrMargin) * CELL_SIZE;
@@ -4936,7 +4948,7 @@ function renderQR(isExport, imageOverride, forceCompositeSource, exportMime) {
     canvas.style.height = displayH + 'px';
     canvas.style.transform = '';
     canvas.style.imageRendering = 'pixelated';
-    canvasWrapper.style.aspectRatio = `${canvasW} / ${canvasH}`;
+    if (canvas.isConnected) canvasWrapper.style.aspectRatio = `${canvasW} / ${canvasH}`;
 
     const fgColor = foregroundColor || '#000000';
     const bgColor = backgroundColor || '#ffffff';
@@ -5258,7 +5270,7 @@ downRight: r < count - 1 && c < count - 1 && finalDark[r + 1][c + 1] === isDark 
                             moduleRect, paint.css, getLiquidNeighbors(r, c, isDark)
                         );
                     } else {
-                        drawStyledModule(
+                        drawStyledModuleOn(ctx,
                             moduleRect.x,
                             moduleRect.y,
                             moduleRect.width,
@@ -5287,7 +5299,7 @@ downRight: r < count - 1 && c < count - 1 && finalDark[r + 1][c + 1] === isDark 
                             moduleRect, paint.css, getLiquidNeighbors(r, c, isDark)
                         );
                     } else {
-                        drawStyledModule(
+                        drawStyledModuleOn(ctx,
                             moduleRect.x,
                             moduleRect.y,
                             moduleRect.width,
@@ -5434,7 +5446,12 @@ function modifyPixel(r, c, targetColor) {
     if (!pixelMap || r<0 || c<0 || r>=pixelMap.length || c>=pixelMap.length) return false;
     const cell = pixelMap[r][c];
     if (!isEditableDataCell(cell)) return false;
+    if (!setModuleBit(currentSuffixBytes, cell, targetColor)) return false;
+    drawnPixels.set(`${r},${c}`, targetColor);
+    return true;
+}
 
+function setModuleBit(bytes, cell, targetColor) {
     const maskBit = (maskPattern === -2) ? 0 : cell.maskVal;
     // targetColor (1=Black, 0=White)
     // If Mask=0, Data=1 -> Black. Data=0 -> White.
@@ -5448,14 +5465,13 @@ function modifyPixel(r, c, targetColor) {
     const bIdx = Math.floor(globalPos / 8);
     const bitPos = 7 - (globalPos % 8);
     
-    if (bIdx >= currentSuffixBytes.length) return false;
+    if (bIdx >= bytes.length) return false;
 
-    const before = (currentSuffixBytes[bIdx] >> bitPos) & 1;
+    const before = (bytes[bIdx] >> bitPos) & 1;
     if (before === reqBit) return false;
 
-    if (reqBit) currentSuffixBytes[bIdx] |= (1<<bitPos);
-    else currentSuffixBytes[bIdx] &= ~(1<<bitPos);
-    drawnPixels.set(`${r},${c}`, targetColor);
+    if (reqBit) bytes[bIdx] |= (1<<bitPos);
+    else bytes[bIdx] &= ~(1<<bitPos);
     return true;
 }
 
@@ -5739,19 +5755,32 @@ function handleGlobalKeyUp(e) {
     }
 }
 
+async function firstFramePng() {
+    const sources = await Promise.all(imageLayers.map(({ uploadInfo, img }) =>
+        uploadInfo?.firstFrameUrl ? loadImageFromUrl(uploadInfo.firstFrameUrl) : img
+    ));
+    const frame = {
+        composite: buildCompositeCanvas(canvas.width, canvas.height, sources),
+        bytes: currentSuffixBytes.slice(),
+        fill: lastWhitenMode === 'white' ? 0 : lastWhitenMode === 'black' ? 1 : null
+    };
+    const type = (pixelMap.length - 17) / 4;
+    const mask = lastState.mask;
+    await optimizeSuffixForArtisticMode(type, mask, false, padFreedomModeActive, { frame });
+    const qr = encodeArtwork(frame.bytes, type, mask, false, padFreedomModeActive);
+    const output = document.createElement('canvas');
+    paintQR(output, output.getContext('2d'), qr, new Map(), true, frame.composite, true, 'image/png');
+    return new Promise((resolve, reject) => {
+        output.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG encoding failed')), 'image/png');
+    });
+}
+
 async function copyToClipboard() {
     const mime = getOutputMime();
     try {
-        if (mime === 'image/gif') {
-            const blob = await exportGifBlob();
-            try {
-                const item = new ClipboardItem({ 'image/gif': blob });
-                await navigator.clipboard.write([item]);
-            } catch (err) {
-                if (lastCopiedAnimatedUrl) URL.revokeObjectURL(lastCopiedAnimatedUrl);
-                lastCopiedAnimatedUrl = URL.createObjectURL(blob);
-                await navigator.clipboard.writeText(lastCopiedAnimatedUrl);
-            }
+        if (hasAnyAnimatedLayer() || hasAnyVideoLayer()) {
+            const item = new ClipboardItem({ 'image/png': firstFramePng() });
+            await navigator.clipboard.write([item]);
         } else {
             const blob = await exportCurrentBlob(mime);
             try {
