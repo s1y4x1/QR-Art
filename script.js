@@ -255,46 +255,6 @@ function waitNextVideoFrame(video, timeoutMs = 1200) {
     });
 }
 
-function waitForVideoClockAdvance(video, previousTimeSec, timeoutMs = 5000) {
-    return new Promise((resolve) => {
-        let settled = false;
-        const done = () => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            resolve();
-        };
-        const onTick = () => {
-            const ct = Math.max(0, Number(video && video.currentTime) || 0);
-            if ((video && video.ended) || ct > previousTimeSec + 0.0005) {
-                done();
-            }
-        };
-        const cleanup = () => {
-            if (!video) return;
-            video.removeEventListener('timeupdate', onTick);
-            video.removeEventListener('ended', onTick);
-            if (timer) clearTimeout(timer);
-        };
-
-        const timer = setTimeout(() => {
-            done();
-        }, Math.max(1000, timeoutMs));
-
-        if (video) {
-            video.addEventListener('timeupdate', onTick);
-            video.addEventListener('ended', onTick);
-            if (typeof video.requestVideoFrameCallback === 'function') {
-                video.requestVideoFrameCallback(() => {
-                    onTick();
-                    done();
-                });
-            }
-        }
-
-        onTick();
-    });
-}
 
 async function cooperativeYield() {
     if (typeof document !== 'undefined' && !!document.hidden) {
@@ -714,7 +674,7 @@ async function processVideoFramesForPreview(reason = '正在处理视频帧', op
     const fps = Math.max(1, Math.min(60, Math.round(uploadInfo.videoFps || 30)));
     const duration = Math.max(0.01, getSafeVideoDuration(video, uploadInfo.videoDuration || 0.01));
     uploadInfo.videoDuration = duration;
-    const totalFrames = Math.max(1, Math.floor(duration * fps));
+    const totalFrames = Math.max(1, Math.ceil(duration * fps));
     const delay = Math.max(10, Math.round(1000 / fps));
     const shouldShowProgress = forExport ? true : (artisticOn && totalFrames > 20);
     const showFrameProgress = forExport ? artisticOn : (artisticOn && totalFrames > 20);
@@ -6470,26 +6430,29 @@ async function exportVideoBlob() {
         if (!cache || !cache.frames || !cache.frames.length) {
             throw new Error('导出已取消');
         }
-    const totalFrames = cache.frames.length;
+        return await recordVideoFrames(srcVideo, cache.frames);
+    } finally {
+        canvas.style.visibility = previousCanvasVisibility;
+    }
+}
+
+async function recordVideoFrames(srcVideo, frames) {
+    const totalFrames = frames.length;
     const sourceDuration = Math.max(
         0.01,
         getSafeVideoDuration(srcVideo, uploadInfo.videoDuration || (totalFrames / Math.max(1, uploadInfo.videoFps || 30)))
     );
     const preferredFps = Math.max(1, Math.min(60, Math.round(uploadInfo.videoFps || 30)));
     const streamFps = preferredFps;
-    const frameDelay = Math.max(10, Math.round(1000 / streamFps));
-    const getFrameDelay = (idx) => {
-        const item = cache.frames[idx];
-        return Math.max(10, item && item.delay ? item.delay : frameDelay);
-    };
-    const frameDurationMs = cache.frames.reduce((sum, _item, idx) => sum + getFrameDelay(idx), 0);
 
     const outputCanvas = document.createElement('canvas');
     outputCanvas.width = Math.max(1, canvas.width);
     outputCanvas.height = Math.max(1, canvas.height);
     const octx = outputCanvas.getContext('2d', { willReadFrequently: true });
 
-    const stream = outputCanvas.captureStream(streamFps);
+    const manualCapture = typeof window.CanvasCaptureMediaStreamTrack?.prototype.requestFrame === 'function';
+    const stream = outputCanvas.captureStream(manualCapture ? 0 : streamFps);
+    const videoTrack = stream.getVideoTracks()[0];
     let audioTrack = null;
     let hasAudioTrack = false;
     const shouldMergeAudio = !!(exportAudioCb ? exportAudioCb.checked : true);
@@ -6523,124 +6486,72 @@ async function exportVideoBlob() {
     });
 
     const useAudioClockMode = shouldMergeAudio && hasAudioTrack;
-    const durationEstimate = Math.max(
-        0.01,
-        useAudioClockMode ? sourceDuration : (frameDurationMs / 1000)
-    );
 
-    const paintFrameByIndex = (index) => {
-        const idx = Math.max(0, Math.min(totalFrames - 1, index));
-        const item = cache.frames[idx];
-        octx.clearRect(0, 0, outputCanvas.width, outputCanvas.height);
-        if (item && item.imageData) {
-            octx.putImageData(item.imageData, 0, 0);
-        }
-    };
+    function paintFrame(index) {
+        octx.putImageData(frames[index].imageData, 0, 0);
+        if (manualCapture) videoTrack.requestFrame();
+    }
 
     computeCancelRequested = false;
-    paintFrameByIndex(0);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    recorder.start();
-
     showComputeOverlay('导出中...', useAudioClockMode ? '正在合并音频与视频' : '正在录制视频');
-    setComputeProgress(0, totalFrames, durationEstimate);
-
+    setComputeProgress(0, totalFrames, sourceDuration);
     try {
         if (useAudioClockMode) {
-            try {
-                srcVideo.playbackRate = 1;
-                srcVideo.currentTime = 0;
-                await srcVideo.play();
-            } catch (_) {
-                throw new Error('导出视频失败：无法启动视频时钟');
-            }
-
-            let lastIndex = 0;
-            let stagnantClockCount = 0;
-            let lastClock = Math.max(0, Number(srcVideo.currentTime) || 0);
-            const wallStart = performance.now();
-
-            while (true) {
-                if (computeCancelRequested) {
-                    throw new Error('导出已取消');
-                }
-
-                const nowClock = Math.max(0, Number(srcVideo.currentTime) || 0);
-                if (nowClock <= lastClock + 0.0005) {
-                    stagnantClockCount += 1;
-                } else {
-                    stagnantClockCount = 0;
-                }
-                const forceWallClock = stagnantClockCount >= 3 || (typeof document !== 'undefined' && !!document.hidden);
-
-                let normalized = 0;
-                if (forceWallClock) {
-                    normalized = Math.min(1, Math.max(0, (performance.now() - wallStart) / Math.max(1, durationEstimate * 1000)));
-                } else {
-                    normalized = durationEstimate > 0 ? Math.min(1, nowClock / durationEstimate) : 0;
-                }
-
-                const frameIndex = Math.max(0, Math.min(totalFrames - 1, Math.floor(normalized * totalFrames)));
-                if (frameIndex !== lastIndex) {
-                    paintFrameByIndex(frameIndex);
-                    lastIndex = frameIndex;
-                }
-
-                setComputeProgress(frameIndex, totalFrames, durationEstimate * (1 - normalized));
-
-                lastClock = Math.max(lastClock, nowClock);
-                const finishedByClock = !forceWallClock && (srcVideo.ended || nowClock >= sourceDuration - 0.03);
-                const finishedByWall = forceWallClock && ((performance.now() - wallStart) >= (durationEstimate * 1000 - 30));
-                if (finishedByClock || finishedByWall) {
-                    break;
-                }
-
-                if (forceWallClock) {
-                    await new Promise((resolve) => setTimeout(resolve, 100));
-                } else {
-                    await waitForVideoClockAdvance(srcVideo, nowClock, 1200);
-                }
-            }
-        } else {
-            let remainingMs = frameDurationMs;
-            for (let i = 1; i < totalFrames; i++) {
-                if (computeCancelRequested) {
-                    throw new Error('导出已取消');
-                }
-                const delay = getFrameDelay(i - 1);
-                await new Promise((resolve) => setTimeout(resolve, delay));
-                remainingMs -= delay;
-                paintFrameByIndex(i);
-                setComputeProgress(i, totalFrames, remainingMs / 1000);
-            }
+            await waitForVideoDataReady(srcVideo, 3000);
+            srcVideo.playbackRate = 1;
         }
+        recorder.start();
+        paintFrame(0);
+        if (useAudioClockMode) await srcVideo.play();
 
-        paintFrameByIndex(totalFrames - 1);
-        await new Promise((resolve) => setTimeout(resolve, Math.max(100, getFrameDelay(totalFrames - 1))));
+        // Captured audio reaches MediaRecorder before the player's presentation
+        // clock accounts for output latency. Schedule against elapsed recording
+        // time from playback start, using each cached frame's source timestamp.
+        const start = performance.now();
+        let index = 0;
+        while (true) {
+            if (computeCancelRequested) throw new Error('导出已取消');
+            const time = (performance.now() - start) / 1000;
+            if (time >= sourceDuration) break;
+            let next = index;
+            while (next + 1 < totalFrames && frames[next + 1].timeSec <= time) next++;
+            if (next !== index) {
+                index = next;
+                paintFrame(index);
+                setComputeProgress(index, totalFrames, sourceDuration - time);
+            }
+            const deadline = frames[index + 1]?.timeSec ?? sourceDuration;
+            await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(20, (deadline - time) * 1000))));
+        }
+        // Let the final audio packet reach the recorder before stopping it.
+        if (useAudioClockMode && !srcVideo.ended) {
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, 150);
+                srcVideo.addEventListener('ended', () => {
+                    clearTimeout(timer);
+                    resolve();
+                }, { once: true });
+            });
+        }
         if (computeCancelRequested) throw new Error('导出已取消');
         setComputeProgress(totalFrames, totalFrames);
     } finally {
-        renderQR(false);
+        srcVideo.pause();
+        if (recorder.state !== 'inactive') {
+            recorder.stop();
+            await recorderDone;
+        }
+        for (const track of stream.getTracks()) track.stop();
         hideComputeOverlay();
-        try { srcVideo.pause(); } catch (_) {}
-        try {
-            if (typeof recorder.requestData === 'function' && recorder.state === 'recording') {
-                recorder.requestData();
-            }
-            if (recorder.state !== 'inactive') recorder.stop();
-        } catch (_) {}
-        await recorderDone;
+        renderQR(false);
     }
 
     const blobType = recorderMime || 'video/webm';
     if (!chunks.length) {
         throw new Error('导出视频失败：未生成帧数据');
     }
-        const rawBlob = new Blob(chunks, { type: blobType });
-        return await patchWebmDurationMetadata(rawBlob, durationEstimate);
-    } finally {
-        canvas.style.visibility = previousCanvasVisibility;
-    }
+    const rawBlob = new Blob(chunks, { type: blobType });
+    return patchWebmDurationMetadata(rawBlob, sourceDuration);
 }
 
 async function handleImageUpload(e) {
