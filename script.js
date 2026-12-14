@@ -1139,10 +1139,7 @@ let lastDrawPos = null;
 // Map Data
 let pixelMap = []; // 2D array: { type: 'data'|'ec'|'func', globalBitIndex, maskVal }
 let totalDataBits = 0;
-let totalDataBytes = 0;
 let dataByteBlockRow = [];
-let ecInterleavedBlockRow = [];
-let ecInterleavedBlockCol = [];
 let headerBitLength = 0; 
 let payloadStartBit = 0; // Header + UserText + '#'
 let payloadEditableEndBit = 0; // Exclusive end bit index of editable suffix payload
@@ -4107,7 +4104,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     const isCanceled = typeof options.isCanceled === 'function' ? options.isCanceled : (() => false);
     const sourceImage = optimizationImageSourceOverride || previewImg;
-    if (!pixelMap || !generatedQR || !sourceImage || !importState.active) {
+    if (!pixelMap || !sourceImage || !importState.active) {
         lastArtisticSolveStats = null;
         return { canceled: false };
     }
@@ -4118,7 +4115,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     }
 
     const basisMode = isImageBasisMode();
-    const moduleCount = generatedQR.getModuleCount();
+    const moduleCount = pixelMap.length;
     let qrStartX = 0;
     let qrStartY = 0;
     let moduleW = CELL_SIZE;
@@ -4209,12 +4206,11 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
     const useGlobalDirection = fillDirection === 'global';
     const allowCoveredFreedom = !!(allowCoveredFreedomCb && allowCoveredFreedomCb.checked);
 
-    const initialWork = currentSuffixBytes.slice();
     const mutableByBlock = new Map();
     const coveredMutableByBlock = new Map();
     const ecTargetsByBlock = new Map();
     const editableBitCoord = new Map();
-    const count = generatedQR.getModuleCount();
+    const count = moduleCount;
 
     for (let r = 0; r < count; r++) {
         for (let c = 0; c < count; c++) {
@@ -4224,7 +4220,7 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
                 const t = targetAt(r, c);
                 if (t !== null && Number.isFinite(cell.ecBlockRow) && cell.ecBlockRow >= 0) {
                     if (!ecTargetsByBlock.has(cell.ecBlockRow)) ecTargetsByBlock.set(cell.ecBlockRow, []);
-                    ecTargetsByBlock.get(cell.ecBlockRow).push({ r, c, t });
+                    ecTargetsByBlock.get(cell.ecBlockRow).push({ r, c, t, bit: cell.ecBit });
                 }
                 continue;
             }
@@ -4256,81 +4252,6 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
         return { canceled: false };
     }
 
-    const solveLinearGF2 = (matrix, rhs, varCount) => {
-        const rowCount = matrix.length;
-        const aug = matrix.map((row, i) => row.slice().concat([rhs[i] & 1]));
-        let pivotRow = 0;
-        const pivots = [];
-
-        for (let col = 0; col < varCount && pivotRow < rowCount; col++) {
-            let sel = -1;
-            for (let r = pivotRow; r < rowCount; r++) {
-                if (aug[r][col]) {
-                    sel = r;
-                    break;
-                }
-            }
-            if (sel === -1) continue;
-            if (sel !== pivotRow) {
-                const tmp = aug[pivotRow];
-                aug[pivotRow] = aug[sel];
-                aug[sel] = tmp;
-            }
-
-            for (let r = 0; r < rowCount; r++) {
-                if (r === pivotRow) continue;
-                if (!aug[r][col]) continue;
-                for (let c = col; c <= varCount; c++) {
-                    aug[r][c] ^= aug[pivotRow][c];
-                }
-            }
-
-            pivots.push({ row: pivotRow, col });
-            pivotRow++;
-        }
-
-        for (let r = 0; r < rowCount; r++) {
-            let allZero = true;
-            for (let c = 0; c < varCount; c++) {
-                if (aug[r][c]) {
-                    allZero = false;
-                    break;
-                }
-            }
-            if (allZero && aug[r][varCount]) return null;
-        }
-
-        const x = new Array(varCount).fill(0);
-        for (let i = pivots.length - 1; i >= 0; i--) {
-            const p = pivots[i];
-            let v = aug[p.row][varCount];
-            for (let c = p.col + 1; c < varCount; c++) {
-                if (aug[p.row][c]) v ^= x[c];
-            }
-            x[p.col] = v & 1;
-        }
-        return x;
-    };
-
-    const work = currentSuffixBytes.slice();
-    let totalTargets = 0;
-    let totalFreedoms = 0;
-    let remainingMismatch = 0;
-    let blocksNoFreedom = 0;
-    let coveredFreedomUsed = 0;
-
-    const globalFallbackBits = new Set();
-    mutableByBlock.forEach((arr) => {
-        if (!arr) return;
-        for (let i = 0; i < arr.length; i++) globalFallbackBits.add(arr[i]);
-    });
-    if (allowCoveredFreedom) {
-        coveredMutableByBlock.forEach((arr) => {
-            if (!arr) return;
-            for (let i = 0; i < arr.length; i++) globalFallbackBits.add(arr[i]);
-        });
-    }
-
     const getBitCoord = (g) => editableBitCoord.get(g) || null;
 
     const sortBitsByDirection = (bitList) => {
@@ -4357,556 +4278,78 @@ async function optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator,
         return bitList;
     };
 
-    const allTargetRows = [...ecTargetsByBlock.keys()];
-    if (fillDirection !== 'top-down' && fillDirection !== 'global') {
-        const rowMetrics = new Map();
-        allTargetRows.forEach((row) => {
-            const candidateBits = [...new Set([
-                ...(mutableByBlock.get(row) || []),
-                ...(coveredMutableByBlock.get(row) || [])
-            ])];
-            const coords = [];
-            for (let i = 0; i < candidateBits.length; i++) {
-                const p = getBitCoord(candidateBits[i]);
-                if (p) coords.push(p);
-            }
-
-            if (!coords.length) {
-                const targets = ecTargetsByBlock.get(row) || [];
-                for (let i = 0; i < targets.length; i++) {
-                    coords.push({ r: targets[i].r, c: targets[i].c });
-                }
-            }
-
-            if (!coords.length) {
-                rowMetrics.set(row, { avgR: 0, avgC: 0, minR: 0, maxR: 0, minC: 0, maxC: 0 });
-                return;
-            }
-
-            let sumR = 0;
-            let sumC = 0;
-            let minR = Infinity;
-            let maxR = -Infinity;
-            let minC = Infinity;
-            let maxC = -Infinity;
-            for (let i = 0; i < coords.length; i++) {
-                const p = coords[i];
-                sumR += p.r;
-                sumC += p.c;
-                if (p.r < minR) minR = p.r;
-                if (p.r > maxR) maxR = p.r;
-                if (p.c < minC) minC = p.c;
-                if (p.c > maxC) maxC = p.c;
-            }
-
-            rowMetrics.set(row, {
-                avgR: sumR / coords.length,
-                avgC: sumC / coords.length,
-                minR,
-                maxR,
-                minC,
-                maxC
-            });
-        });
-
-        allTargetRows.sort((a, b) => {
-            const ma = rowMetrics.get(a) || { avgR: 0, avgC: 0, minR: 0, maxR: 0, minC: 0, maxC: 0 };
-            const mb = rowMetrics.get(b) || { avgR: 0, avgC: 0, minR: 0, maxR: 0, minC: 0, maxC: 0 };
-
-            if (fillDirection === 'bottom-up') {
-                if (ma.maxR !== mb.maxR) return mb.maxR - ma.maxR;
-                if (ma.avgR !== mb.avgR) return mb.avgR - ma.avgR;
-                if (ma.minC !== mb.minC) return ma.minC - mb.minC;
-            } else if (fillDirection === 'left-right') {
-                if (ma.minC !== mb.minC) return ma.minC - mb.minC;
-                if (ma.avgC !== mb.avgC) return ma.avgC - mb.avgC;
-                if (ma.minR !== mb.minR) return ma.minR - mb.minR;
-            } else if (fillDirection === 'right-left') {
-                if (ma.maxC !== mb.maxC) return mb.maxC - ma.maxC;
-                if (ma.avgC !== mb.avgC) return mb.avgC - ma.avgC;
-                if (ma.minR !== mb.minR) return ma.minR - mb.minR;
-            }
-
-            return a - b;
-        });
-    }
-
-    const blockProgressSteps = allTargetRows.length;
-    const globalProgressSteps = useGlobalDirection
-        ? Math.max(1, Math.ceil(Math.max(1, globalFallbackBits.size) / 32))
-        : 0;
-    const totalProgressSteps = Math.max(1, blockProgressSteps + globalProgressSteps);
-    for (let bi = 0; bi < allTargetRows.length; bi++) {
-        if (isCanceled()) return { canceled: true };
-        const row = allTargetRows[bi];
-        const primaryFreedoms = (mutableByBlock.get(row) || []);
-        const coveredFreedoms = (coveredMutableByBlock.get(row) || []);
-        let freedoms = sortBitsByDirection([...new Set(primaryFreedoms)]);
-        const extraCoveredFreedoms = sortBitsByDirection(
-            [...new Set(coveredFreedoms)].filter((g) => !freedoms.includes(g))
-        );
-        const targets = (ecTargetsByBlock.get(row) || []);
-        if (!targets.length) continue;
+    // A fixed mask cancels out of every XOR delta. Only the baseline needs it.
+    const work = currentSuffixBytes.slice();
+    const base = encodeArtwork(work, typeNumber, evalMask, hasSeparator, usePadFreedomMode);
+    const unmask = maskPattern === -2 ? qrcode.QRUtil.getMaskFunction(base.maskPattern) : null;
+    const blocks = qrcode.QRRSBlock.getRSBlocks(typeNumber, qrcode.QRErrorCorrectionLevel[eccLevel]);
+    const jobs = [];
+    const generators = new Map();
+    let offset = 0, totalTargets = 0, totalFreedoms = 0;
+    let coverageLimited = false;
+    for (const [row, block] of blocks.entries()) {
+        const start = offset;
+        offset += block.dataCount * 8;
+        const targets = ecTargetsByBlock.get(row);
+        if (!targets) continue;
+        const ecBytes = block.totalCount - block.dataCount;
+        if (!generators.has(ecBytes)) {
+            const poly = qrcode.QRUtil.getErrorCorrectPolynomial(ecBytes);
+            generators.set(ecBytes, Array.from({ length: ecBytes + 1 }, (_, i) => poly.getAt(i)));
+        }
+        const mask = new Uint32Array(Math.ceil(ecBytes / 4));
+        const error = new Uint32Array(mask.length);
+        for (const { r, c, t, bit } of targets) {
+            const flag = 1 << (bit & 31);
+            mask[bit >>> 5] |= flag;
+            if (base.isDark(r, c) ^ (unmask && unmask(r, c)) ^ t) error[bit >>> 5] |= flag;
+        }
+        const localBits = map => sortBitsByDirection(map.get(row) || []).map(g => g - start);
+        const primary = localBits(mutableByBlock);
+        const covered = allowCoveredFreedom ? localBits(coveredMutableByBlock) : [];
         totalTargets += targets.length;
-        totalFreedoms += freedoms.length + (allowCoveredFreedom ? extraCoveredFreedoms.length : 0);
-        if (!freedoms.length && allowCoveredFreedom && extraCoveredFreedoms.length) {
-            freedoms = extraCoveredFreedoms.slice();
-            coveredFreedomUsed += freedoms.length;
-        }
-        if (!freedoms.length) {
-            blocksNoFreedom += 1;
-            remainingMismatch += targets.length;
-            if (onProgress) onProgress(Math.min(blockProgressSteps, bi + 1), totalProgressSteps);
-            continue;
-        }
-
-        const evalQrBits = (bytes) => {
-            const suffix = usePadFreedomMode ? '' : buildSuffixStringFromBytes(bytes, payloadStartBit, payloadEditableEndBit);
-            const padBytes = usePadFreedomMode ? collectBytesFromBitRange(bytes, payloadStartBit, payloadEditableEndBit) : null;
-            const qrEval = createQrFromSuffix(typeNumber, evalMask, hasSeparator, suffix, padBytes);
-            const bits = new Array(targets.length);
-            for (let i = 0; i < targets.length; i++) {
-                const p = targets[i];
-                bits[i] = qrEval.isDark(p.r, p.c) ? 1 : 0;
-            }
-            return bits;
-        };
-
-        const evalMismatchFromBits = (bits) => {
-            let mismatch = 0;
-            for (let i = 0; i < targets.length; i++) {
-                if (bits[i] !== targets[i].t) mismatch++;
-            }
-            return mismatch;
-        };
-
-        const baseBits = evalQrBits(work);
-        let bestMismatch = evalMismatchFromBits(baseBits);
-
-        const rhs = new Array(targets.length);
-        for (let i = 0; i < targets.length; i++) rhs[i] = baseBits[i] ^ targets[i].t;
-
-        const matrix = Array.from({ length: targets.length }, () => new Array(freedoms.length).fill(0));
-        for (let j = 0; j < freedoms.length; j++) {
-            if (isCanceled()) return { canceled: true };
-            const g = freedoms[j];
-            const bIdx = Math.floor(g / 8);
-            const bitPos = 7 - (g % 8);
-            if (bIdx < 0 || bIdx >= work.length) continue;
-
-            work[bIdx] ^= (1 << bitPos);
-            const flipBits = evalQrBits(work);
-            work[bIdx] ^= (1 << bitPos);
-
-            for (let i = 0; i < targets.length; i++) {
-                matrix[i][j] = baseBits[i] ^ flipBits[i];
-            }
-
-            if ((j & 31) === 31) {
-                await cooperativeYield();
-            }
-        }
-        const solution = solveLinearGF2(matrix, rhs, freedoms.length);
-        let workingBits = baseBits.slice();
-        if (solution) {
-            for (let j = 0; j < freedoms.length; j++) {
-                if (isCanceled()) return { canceled: true };
-                if (!solution[j]) continue;
-                const g = freedoms[j];
-                const bIdx = Math.floor(g / 8);
-                const bitPos = 7 - (g % 8);
-                if (bIdx < 0 || bIdx >= work.length) continue;
-                work[bIdx] ^= (1 << bitPos);
-            }
-            workingBits = evalQrBits(work);
-            bestMismatch = evalMismatchFromBits(workingBits);
-        }
-        if (!solution) {
-            workingBits = baseBits.slice();
-            bestMismatch = evalMismatchFromBits(workingBits);
-        }
-
-        // Local improvement on top of linear solve result:
-        // try beneficial single-bit flips using the precomputed influence matrix.
-        const hillPasses = useGlobalDirection ? 3 : 1;
-        for (let pass = 0; pass < hillPasses && bestMismatch > 0; pass++) {
-            let improvedThisPass = false;
-            for (let j = 0; j < freedoms.length; j++) {
-                if (isCanceled()) return { canceled: true };
-                let delta = 0;
-                for (let i = 0; i < targets.length; i++) {
-                    if (!matrix[i][j]) continue;
-                    const beforeMismatch = workingBits[i] !== targets[i].t;
-                    delta += beforeMismatch ? -1 : 1;
-                }
-                if (delta >= 0) continue;
-
-                const g = freedoms[j];
-                const bIdx = Math.floor(g / 8);
-                const bitPos = 7 - (g % 8);
-                if (bIdx < 0 || bIdx >= work.length) continue;
-                work[bIdx] ^= (1 << bitPos);
-
-                for (let i = 0; i < targets.length; i++) {
-                    if (matrix[i][j]) workingBits[i] ^= 1;
-                }
-
-                bestMismatch += delta;
-                improvedThisPass = true;
-                if ((j & 63) === 63) {
-                    await cooperativeYield();
-                }
-                if (bestMismatch <= 0) break;
-            }
-            if (!improvedThisPass) break;
-        }
-
-        // Final precise check against fully rebuilt QR state.
-        bestMismatch = evalMismatchFromBits(evalQrBits(work));
-
-        if (allowCoveredFreedom && extraCoveredFreedoms.length > 0 && bestMismatch > 0) {
-            let usedCoveredInRow = 0;
-            const coveredPasses = useGlobalDirection ? 2 : 1;
-            for (let pass = 0; pass < coveredPasses && bestMismatch > 0; pass++) {
-                let improved = false;
-                for (let i = 0; i < extraCoveredFreedoms.length; i++) {
-                    if (isCanceled()) return { canceled: true };
-                    const g = extraCoveredFreedoms[i];
-                    const bIdx = Math.floor(g / 8);
-                    const bitPos = 7 - (g % 8);
-                    if (bIdx < 0 || bIdx >= work.length) continue;
-
-                    work[bIdx] ^= (1 << bitPos);
-                    const nowMismatch = evalMismatchFromBits(evalQrBits(work));
-                    if (nowMismatch <= bestMismatch) {
-                        if (nowMismatch < bestMismatch) improved = true;
-                        bestMismatch = nowMismatch;
-                        usedCoveredInRow += 1;
-                    } else {
-                        work[bIdx] ^= (1 << bitPos);
-                    }
-
-                    if ((i & 31) === 31) {
-                        await cooperativeYield();
-                    }
-                    if (bestMismatch <= 0) break;
-                }
-                if (!improved) break;
-            }
-            coveredFreedomUsed += usedCoveredInRow;
-        }
-
-        remainingMismatch += bestMismatch;
-
-        if (onProgress) onProgress(Math.min(blockProgressSteps, bi + 1), totalProgressSteps);
-        if ((bi & 1) === 1) {
-            await cooperativeYield();
-        }
+        totalFreedoms += primary.length + covered.length;
+        if (primary.length + covered.length < targets.length) coverageLimited = true;
+        jobs.push({
+            start, dataBytes: block.dataCount, generator: generators.get(ecBytes),
+            primary, covered, mask, error, global: useGlobalDirection
+        });
     }
 
-    let globalGreedyUsed = 0;
-    let unusedEditableBits = 0;
-
-    if (useGlobalDirection && remainingMismatch > 0 && globalFallbackBits.size > 0 && totalTargets > 0) {
-        let globalProgressDone = 0;
-        const pushGlobalProgress = () => {
-            if (!onProgress) return;
-            globalProgressDone = Math.min(globalProgressSteps, globalProgressDone + 1);
-            onProgress(blockProgressSteps + globalProgressDone, totalProgressSteps);
-        };
-
-        const allTargets = [];
-        ecTargetsByBlock.forEach((arr) => {
-            if (arr && arr.length) allTargets.push(...arr);
-        });
-
-        const evalGlobalMismatch = (bytes) => {
-            const suffix = usePadFreedomMode ? '' : buildSuffixStringFromBytes(bytes, payloadStartBit, payloadEditableEndBit);
-            const padBytes = usePadFreedomMode ? collectBytesFromBitRange(bytes, payloadStartBit, payloadEditableEndBit) : null;
-            const qrEval = createQrFromSuffix(typeNumber, evalMask, hasSeparator, suffix, padBytes);
-            let mm = 0;
-            for (let i = 0; i < allTargets.length; i++) {
-                const p = allTargets[i];
-                const bit = qrEval.isDark(p.r, p.c) ? 1 : 0;
-                if (bit !== p.t) mm++;
-            }
-            return mm;
-        };
-
-        const bitDiffersFromInitial = (g) => {
-            const bIdx = Math.floor(g / 8);
-            const bitPos = 7 - (g % 8);
-            if (bIdx < 0 || bIdx >= work.length || bIdx >= initialWork.length) return false;
-            const cur = (work[bIdx] >> bitPos) & 1;
-            const base = (initialWork[bIdx] >> bitPos) & 1;
-            return cur !== base;
-        };
-
-        let globalMismatch = evalGlobalMismatch(work);
-        const editableList = [...globalFallbackBits];
-        editableList.sort((a, b) => {
-            const ad = bitDiffersFromInitial(a) ? 1 : 0;
-            const bd = bitDiffersFromInitial(b) ? 1 : 0;
-            return ad - bd;
-        });
-
-        const globalPasses = 3;
-        for (let pass = 0; pass < globalPasses && globalMismatch > 0; pass++) {
-            let improved = false;
-            for (let i = 0; i < editableList.length; i++) {
-                if (isCanceled()) return { canceled: true };
-                const g = editableList[i];
-                const bIdx = Math.floor(g / 8);
-                const bitPos = 7 - (g % 8);
-                if (bIdx < 0 || bIdx >= work.length) continue;
-
-                const wasChanged = bitDiffersFromInitial(g);
-                work[bIdx] ^= (1 << bitPos);
-                const nowMismatch = evalGlobalMismatch(work);
-                if (nowMismatch < globalMismatch) {
-                    globalMismatch = nowMismatch;
-                    improved = true;
-                    if (!wasChanged) globalGreedyUsed += 1;
-                } else {
-                    work[bIdx] ^= (1 << bitPos);
-                }
-
-                if ((i & 31) === 31) {
-                    pushGlobalProgress();
-                    await cooperativeYield();
-                }
-                if (globalMismatch <= 0) break;
-            }
-            if (!improved) break;
-        }
-
-        while (globalProgressDone < globalProgressSteps) {
-            pushGlobalProgress();
-        }
-
-        remainingMismatch = globalMismatch;
-        for (let i = 0; i < editableList.length; i++) {
-            if (!bitDiffersFromInitial(editableList[i])) unusedEditableBits += 1;
-        }
-    } else if (globalFallbackBits.size > 0) {
-        const editableList = [...globalFallbackBits];
-        for (let i = 0; i < editableList.length; i++) {
-            const g = editableList[i];
-            const bIdx = Math.floor(g / 8);
-            const bitPos = 7 - (g % 8);
-            if (bIdx < 0 || bIdx >= work.length || bIdx >= initialWork.length) continue;
-            const cur = (work[bIdx] >> bitPos) & 1;
-            const base = (initialWork[bIdx] >> bitPos) & 1;
-            if (cur === base) unusedEditableBits += 1;
+    const results = await solveEcBlocks(jobs, isCanceled, onProgress);
+    if (!results || isCanceled()) return { canceled: true };
+    let remainingMismatch = 0, coveredFreedomUsed = 0, globalGreedyUsed = 0;
+    let unusedEditableBits = totalFreedoms;
+    for (const [i, result] of results.entries()) {
+        const job = jobs[i];
+        remainingMismatch += result.mismatch;
+        globalGreedyUsed += result.extra;
+        unusedEditableBits -= result.flips.length;
+        const covered = new Set(job.covered);
+        for (const bit of result.flips) {
+            if (covered.has(bit)) coveredFreedomUsed++;
+            const g = job.start + bit;
+            work[g >>> 3] ^= 128 >>> (g & 7);
         }
     }
-
-    if (onProgress) onProgress(totalProgressSteps, totalProgressSteps);
-
     currentSuffixBytes = work;
     lastArtisticSolveStats = {
-        hasTargets: totalTargets > 0,
-        totalTargets,
-        remainingMismatch,
-        coveredFreedomUsed,
-        globalGreedyUsed,
-        unusedEditableBits,
-        coverageLimited: blocksNoFreedom > 0 || totalFreedoms < totalTargets
+        hasTargets: true, totalTargets, remainingMismatch, coveredFreedomUsed,
+        globalGreedyUsed, unusedEditableBits, coverageLimited
     };
-    return { canceled: false };
+    return { canceled: false, mask: base.maskPattern };
+}
+
+function encodeArtwork(bytes, type, mask, separator, padMode) {
+    const suffix = padMode ? '' : buildSuffixStringFromBytes(bytes, payloadStartBit, payloadEditableEndBit);
+    const pad = padMode ? collectBytesFromBitRange(bytes, payloadStartBit, payloadEditableEndBit) : null;
+    return createQrFromSuffix(type, mask, separator, suffix, pad);
 }
 
 // --- Core Mapping Logic ---
 
 function buildPixelMap(typeNumber, ecLevel, mask) {
-    if(!qrcode.QRUtil || !qrcode.QRRSBlock) {
-        console.error("Library not patched correctly. Missing exports.");
-        return;
-    }
-
-    const moduleCount = typeNumber * 4 + 17;
-    pixelMap = Array(moduleCount).fill().map(() => Array(moduleCount).fill(null));
-
-    // Get RS Blocks
-    const rsBlocks = qrcode.QRRSBlock.getRSBlocks(typeNumber, qrcode.QRErrorCorrectionLevel[ecLevel]);
-    let tDcCount = 0;
-    let maxDcCount = 0;
-    rsBlocks.forEach(b => { 
-        tDcCount += b.dataCount; 
-        maxDcCount = Math.max(maxDcCount, b.dataCount);
-    });
-    totalDataBytes = tDcCount;
-    totalDataBits = tDcCount * 8;
-
-    dataByteBlockRow = new Array(tDcCount).fill(0);
-    let dataByteOffset = 0;
-    for (let r = 0; r < rsBlocks.length; r++) {
-        const dc = rsBlocks[r].dataCount;
-        for (let i = 0; i < dc; i++) dataByteBlockRow[dataByteOffset + i] = r;
-        dataByteOffset += dc;
-    }
-
-    ecInterleavedBlockRow = [];
-    ecInterleavedBlockCol = [];
-    let maxEcCount = 0;
-    rsBlocks.forEach((b) => {
-        const ec = b.totalCount - b.dataCount;
-        if (ec > maxEcCount) maxEcCount = ec;
-    });
-    for (let i = 0; i < maxEcCount; i++) {
-        for (let r = 0; r < rsBlocks.length; r++) {
-            const ec = rsBlocks[r].totalCount - rsBlocks[r].dataCount;
-            if (i < ec) {
-                ecInterleavedBlockRow.push(r);
-                ecInterleavedBlockCol.push(i);
-            }
-        }
-    }
-
-    // Mark Reserved Function Areas (simulation)
-    const markRect = (r1, c1, r2, c2) => {
-        for(let r=r1; r<=r2; r++) for(let c=c1; c<=c2; c++) {
-            if(r>=0 && r<moduleCount && c>=0 && c<moduleCount) pixelMap[r][c] = { type: 'func' };
-        }
-    };
-    
-    markRect(0,0,8,8); // Finder TL
-    markRect(0, moduleCount-8, 8, moduleCount-1); // Finder TR
-    markRect(moduleCount-8, 0, moduleCount-1, 8); // Finder BL
-    
-    // Alignment (Must check collision with Finders)
-    if (typeNumber >= 2) {
-        let positions = qrcode.QRUtil.getPatternPosition(typeNumber);
-        for(let i=0; i<positions.length; i++) {
-            for(let j=0; j<positions.length; j++) {
-                let r = positions[i];
-                let c = positions[j];
-                // Checks if center (r,c) is already occupied (by Finder)
-                // If occupied, skip. Else mark 5x5 region.
-                if (!pixelMap[r] || !pixelMap[r][c]) {
-                    markRect(r-2, c-2, r+2, c+2);
-                }
-            }
-        }
-    }
-
-    // Timing Patterns (After Alignment, in library order, but for marking 'func', 
-    // it effectively occupies space if not already occupied).
-    // Library logic: Skips if occupied.
-    // Our logic: Mark 'func'. If it overwrites Alignment, it's still 'func'. 
-    // But we must NOT overwrite valid Alignment with Data.
-    // Actually, Library draws Timing Pattern over Alignment? No, Timing skips.
-    // So if (pixelMap[i][6]) is Alignment, we keep it as Alignment. 
-    // But both are Func.
-    // The only danger is if we leave a hole.
-    for(let i=0; i<moduleCount; i++) {
-        // Mark Timing Vertical
-        pixelMap[i][6] = { type: 'func' }; 
-        // Mark Timing Horizontal
-        pixelMap[6][i] = { type: 'func' }; 
-    }
-    
-    // Version Info
-    if (typeNumber >= 7) {
-        markRect(0, moduleCount-11, 5, moduleCount-9);
-        markRect(moduleCount-11, 0, moduleCount-9, 5);
-    }
-    
-    // --- De-Interleaving Lookup ---
-    // Standard Interleaving Rule: 
-    // Take byte 0 from Block 1, Byte 0 from Block 2...
-    // Flatten this to get the "Stream Byte Index".
-    // We want reverse: StreamByteIndex -> LinearByteIndex (where Linear is concatenated blocks).
-    // Actually, qrcode logic places Interleaved Sequence onto the Matrix.
-    // So "StreamByteIndex" in ZigZag == "Interleaved Index".
-    // We need to map "Interleaved Index" -> "Original Data Index".
-    
-    // Construct the "Interleaved to Original" Map
-    const interleavedToLinear = new Array(tDcCount);
-    let k = 0; // interleaved index
-    for (let i = 0; i < maxDcCount; i++) {
-        for (let r = 0; r < rsBlocks.length; r++) {
-            if (i < rsBlocks[r].dataCount) {
-                // Calculate "Original Linear Index" of Byte i in Block r
-                // Original Index = (Sum of prev blocks data count) + i
-                let offset = 0;
-                for(let prev=0; prev<r; prev++) offset += rsBlocks[prev].dataCount;
-                interleavedToLinear[k] = offset + i;
-                k++;
-            }
-        }
-    }
-
-    // --- ZigZag Scan ---
-    let inc = -1;
-    let row = moduleCount - 1;
-    let bitIndex = 7;
-    let byteIndex = 0;
-    const maskFunc = qrcode.QRUtil.getMaskFunction(mask);
-
-    for (let col = moduleCount - 1; col > 0; col -= 2) {
-        if (col == 6) col -= 1;
-        while (true) {
-            for (let c = 0; c < 2; c += 1) {
-                if (pixelMap[row][col - c] === null) {
-                    // Start placing Data
-                    // Then EC
-                    // Check if we are in Data range
-                    let type = 'ec';
-                    let globalBit = -1;
-                    let ecInterleavedByte = -1;
-                    let ecBlockRow = -1;
-                    let ecBlockCol = -1;
-                    
-                    if (byteIndex < tDcCount) {
-                        type = 'data';
-                        // Map Interleaved Byte -> Original Byte
-                        const origByte = interleavedToLinear[byteIndex];
-                        // FIXED: Bit Order. Library places MSB first (Bit 7).
-                        // Our bitIndex goes 7 -> 6 -> ... 0.
-                        // So first pixel (bitIndex 7) should map to logical Bit 7 of the byte? 
-                        // Wait. buffer.put writes MSB at current buffer pos.
-                        // If we write 0x80 (10000000), buffer has 1 at pos 0.
-                        // Matrix takes bit at pos 0.
-                        // So P1 (bitIndex 7) corresponds to Bit MSB.
-                        // My `writeBufferBits` (and `drawAt`) handles buffer index.
-                        // `drawAt`: bitPos = 7 - (globalPos % 8).
-                        // If globalPos = X*8 + 0 => bitPos = 7 (MSB).
-                        // So we want P1 (bitIndex 7) to have globalPos with remainder 0.
-                        // So globalBit = origByte * 8 + (7 - bitIndex).
-                        // When bitIndex=7, globalBit = +0. Remainder 0. bitPos=7 (MSB). Correct.
-                        // When bitIndex=0, globalBit = +7. Remainder 7. bitPos=0 (LSB). Correct.
-                        globalBit = origByte * 8 + (7 - bitIndex); 
-                    } else {
-                        ecInterleavedByte = byteIndex - tDcCount;
-                        ecBlockRow = ecInterleavedBlockRow[ecInterleavedByte] ?? -1;
-                        ecBlockCol = ecInterleavedBlockCol[ecInterleavedByte] ?? -1;
-                    }
-                    
-                    pixelMap[row][col-c] = {
-                        type: type,
-                        globalBitIndex: globalBit,
-                        maskVal: maskFunc(row, col-c) ? 1 : 0,
-                        ecInterleavedByte: ecInterleavedByte,
-                        ecBlockRow: ecBlockRow,
-                        ecBlockCol: ecBlockCol
-                    };
-
-                    bitIndex -= 1;
-                    if (bitIndex == -1) {
-                        byteIndex += 1;
-                        bitIndex = 7;
-                    }
-                }
-            }
-            row += inc;
-            if (row < 0 || moduleCount <= row) {
-                row -= inc;
-                inc = -inc;
-                break;
-            }
-        }
-    }
+    ({ pixelMap, dataByteBlockRow, totalDataBits } = createQrMap(qrcode, typeNumber, ecLevel, mask));
 }
 
 
@@ -5409,7 +4852,7 @@ async function updateQR(options = {}) {
     }
 
     if (!skipArtisticPass && artisticModeOn && hasImageUpload && importState.active) {
-        const evalMask = (maskForMake === -1) ? 0 : maskForMake;
+        const evalMask = isNoMask ? 0 : maskForMake;
         if (!suppressComputeOverlay && computeSubtitle) computeSubtitle.textContent = '正在拟合纠错码区';
         try {
             const result = await optimizeSuffixForArtisticMode(typeNumber, evalMask, hasSeparator, usePadFreedomMode, {
@@ -5433,6 +4876,7 @@ async function updateQR(options = {}) {
                 if (!suppressComputeOverlay) hideComputeOverlay();
                 return;
             }
+            if (result.mask !== undefined && !isNoMask) maskForMake = result.mask;
             if (!suppressComputeOverlay) {
                 setComputeProgress(100, 100);
                 setFrameComputeProgress(100, 100);
@@ -5446,95 +4890,18 @@ async function updateQR(options = {}) {
     }
     updateArtisticWarning(lastArtisticSolveStats);
     
-    // RENDER
-    // Reconstruct Suffix String to pass to Lib
-    // We need to extract Suffix Chars from `currentSuffixBytes` starting at `payloadStartBit`.
-    
-    let constructedSuffix = ""; // Fixed: Renamed from suffixStr to avoid conflict
-    let ptr = payloadStartBit;
-    
-    // Read 8-bit chunks
-    while(ptr <= totalDataBits - 8) {
-        let val = 0;
-        for(let i=0; i<8; i++) {
-            const globalPos = ptr + i;
-            const bIdx = Math.floor(globalPos / 8);
-            const bitPos = 7 - (globalPos % 8);
-            // Safe access
-            if (bIdx < currentSuffixBytes.length) {
-                if (currentSuffixBytes[bIdx] & (1<<bitPos)) val |= (1 << (7-i));
-            }
-        }
-        // This 'val' is a raw byte (0-255).
-        // Since we are creating a "Byte Mode" string for `QR8bitByte`,
-        // each charCode must be 0-255.
-        // String.fromCharCode(val) creates a UTF-16 unit with value < 256.
-        // `qrcode` lib will read it as byte.
-        constructedSuffix += String.fromCharCode(val);
-        ptr += 8;
-    }
-    
-    let padBytesForRender = null;
-    if (usePadFreedomMode) {
-        constructedSuffix = '';
-        padBytesForRender = collectBytesFromBitRange(currentSuffixBytes, payloadStartBit, payloadEditableEndBit);
-    }
-
-    drawGrid(constructedSuffix, typeNumber, maskForMake, hasSeparator, padBytesForRender); 
+    drawGrid(typeNumber, maskForMake, hasSeparator, usePadFreedomMode);
     updateMaskControls();
     refreshCellSizeAutoButtonVisibility();
 }
 
-function drawGrid(suffixStr, type, mask, hasSeparator, padBytesForRender = null) {
-    let qr = qrcode(type, eccLevel);
-    
-    // Add Segment 1
-    if (userText && userText.length > 0) {
-        try {
-            if (encodingMode === 'Byte') {
-                 // For library, pass the UTF-8 encoded "binary string"
-                 qr.addData(unescape(encodeURIComponent(userText)), 'Byte');
-            } else {
-                 // Numeric/AlphaNum
-                 qr.addData(userText, encodingMode);
-            }
-        } catch(e) {
-             // Fallback
-             qr.addData(unescape(encodeURIComponent(userText)), 'Byte');
-        }
+function drawGrid(type, mask, hasSeparator, padMode) {
+    const qr = encodeArtwork(currentSuffixBytes, type, mask, hasSeparator, padMode);
+    if (maskPattern === -1 || maskPattern === -2) bestAutoMask = qr.maskPattern;
+    if (lastState.mask !== qr.maskPattern) {
+        buildPixelMap(type, eccLevel, qr.maskPattern);
+        lastState = { ver: type, ecc: eccLevel, mask: qr.maskPattern };
     }
-    
-    if (padBytesForRender && padBytesForRender.length > 0 && qr.setCustomPadBytes) {
-        qr.setCustomPadBytes(padBytesForRender);
-    } else if (hasSeparator || (suffixStr && suffixStr.length > 0)) {
-        // Add Segment 2
-        let seg2Data = suffixStr;
-        if (hasSeparator) seg2Data = "#" + suffixStr;
-        qr.addData(seg2Data, 'Byte');
-    }
-
-    // Critical: Mask
-    // If mask is -1, use make() to calculate best penalty. Else force mask.
-    if (mask !== -1 && qr.makeMasked) {
-        qr.makeMasked(mask);
-    } else {
-        qr.make(); // Auto
-    }
-
-    // Sync PixelMap to the chosen Auto Mask
-    // This allows visual logic (Artistic Mode) to see the correct mask values
-    if (mask === -1 && qr.maskPattern !== undefined) {
-         const realMask = qr.maskPattern;
-         // Rebuild Map with Real Mask
-         buildPixelMap(type, eccLevel, realMask);
-         lastState.mask = realMask; // Update state so we don't rebuild unnecessarily next time?
-            bestAutoMask = realMask;
-         // Actually, if maskPattern is -1, we loop via updateQR -> tempMask 0 -> Rebuild 0.
-         // Then here Rebuild Real.
-         // This is fine.
-    }
-    
-    // Store QR and Render
     generatedQR = qr;
     renderQR(false);
 }
