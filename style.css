@@ -728,6 +728,7 @@ canvas {
 .resize-handle.se { bottom: -5px; right: -5px; cursor: nwse-resize; }
 
 /* Per-layer overlay frames (clones of #import-overlay) */
+#import-overlay,
 .layer-overlay {
     position: absolute;
     box-sizing: border-box;
@@ -774,7 +775,7 @@ canvas {
     position: absolute;
     inset: 0;
     pointer-events: none;
-    z-index: 8;
+    z-index: 13;
 }
 
 .canvas-wrapper {

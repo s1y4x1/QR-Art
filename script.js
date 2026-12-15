@@ -1159,10 +1159,6 @@ let importState = {
     relX: 0, // Relative to canvas.offsetLeft
     relY: 0, // Relative to canvas.offsetTop
     isDragging: false,
-    lastX: 0,
-    lastY: 0,
-    lastMoveDx: 0,
-    lastMoveDy: 0,
     dragGrabOffsetX: 0,
     dragGrabOffsetY: 0
 };
@@ -1261,9 +1257,7 @@ let finderStyle = 'classic';
 let alignStyle = 'classic';
 let qrRotationDeg = 0;
 let imageRotationDeg = 0;
-let lastNonBasisImportRect = null;
-let lastBasisImportRect = null;
-let lastNonBasisCellSize = null;
+const modeViews = { image: null, qr: null };
 let basisImageWidth = 0;
 let basisImageHeight = 0;
 let lastArtisticSolveStats = null;
@@ -1798,6 +1792,8 @@ function scaleBasisScene(scale) {
 
     basisImageWidth = Math.max(1, Math.round((basisImageWidth || canvas.width || 1) * scale));
     basisImageHeight = Math.max(1, Math.round((basisImageHeight || canvas.height || 1) * scale));
+    const layer = getActiveLayer();
+    if (layer) Object.assign(layer, { basisImageWidth, basisImageHeight });
 
     importState.width = Math.max(20, importState.width * scale);
     importState.height = Math.max(20, importState.height * scale);
@@ -1825,6 +1821,16 @@ function syncCellSizeFromBasisBox(moduleCountOverride) {
 }
 
 function getOverlayInnerBoxInternal(canvasW, canvasH, displayW, displayH, stateOverride, overlayOverride) {
+    const box = getDisplayedOverlayBox(stateOverride, overlayOverride);
+    const ratioX = displayW > 0 ? canvasW / displayW : 1;
+    const ratioY = displayH > 0 ? canvasH / displayH : 1;
+    return {
+        x: box.x * ratioX, y: box.y * ratioY,
+        width: box.width * ratioX, height: box.height * ratioY
+    };
+}
+
+function getDisplayedOverlayBox(stateOverride, overlayOverride) {
     const st = stateOverride || importState;
     const ov = overlayOverride || importOverlay;
     const offsets = getCanvasContentOffsets();
@@ -1835,15 +1841,76 @@ function getOverlayInnerBoxInternal(canvasW, canvasH, displayW, displayH, stateO
     const ovBorderRight = parseFloat(ovStyle.borderRightWidth) || 0;
     const ovBorderTop = parseFloat(ovStyle.borderTopWidth) || 0;
     const ovBorderBottom = parseFloat(ovStyle.borderBottomWidth) || 0;
-    const ratioX = displayW > 0 ? (canvasW / displayW) : 1;
-    const ratioY = displayH > 0 ? (canvasH / displayH) : 1;
-
     return {
-        x: (relX - offsets.left + ovBorderLeft) * ratioX,
-        y: (relY - offsets.top + ovBorderTop) * ratioY,
-        width: Math.max(0, (st.width - ovBorderLeft - ovBorderRight) * ratioX),
-        height: Math.max(0, (st.height - ovBorderTop - ovBorderBottom) * ratioY)
+        x: relX - offsets.left + ovBorderLeft,
+        y: relY - offsets.top + ovBorderTop,
+        width: Math.max(0, st.width - ovBorderLeft - ovBorderRight),
+        height: Math.max(0, st.height - ovBorderTop - ovBorderBottom)
     };
+}
+
+// Inverse of getOverlayInnerBoxInternal, in displayed canvas pixels.
+function placeOverlay(layer, box) {
+    const style = getComputedStyle(layer.overlayEl);
+    const offset = getCanvasContentOffsets();
+    const left = parseFloat(style.borderLeftWidth) || 0;
+    const top = parseFloat(style.borderTopWidth) || 0;
+    const st = layer.importState;
+    st.relX = box.x + offset.left - left;
+    st.relY = box.y + offset.top - top;
+    st.width = box.width + left + (parseFloat(style.borderRightWidth) || 0);
+    st.height = box.height + top + (parseFloat(style.borderBottomWidth) || 0);
+    st.x = canvas.offsetLeft + st.relX;
+    st.y = canvas.offsetTop + st.relY;
+}
+
+function switchCanvasBasis(toImage) {
+    const from = toImage ? 'qr' : 'image';
+    const to = toImage ? 'image' : 'qr';
+    modeViews[from] = {
+        zoomLevel, cell: CELL_SIZE,
+        scrollX: canvasWrapper.scrollLeft, scrollY: canvasWrapper.scrollTop
+    };
+    for (const layer of imageLayers) {
+        const { width, height, relX, relY } = layer.importState;
+        layer.views ??= {};
+        layer.views[from] = { width, height, relX, relY };
+    }
+    const view = modeViews[to];
+    if (view) {
+        zoomLevel = view.zoomLevel;
+        CELL_SIZE = view.cell;
+    } else if (toImage) {
+        zoomLevel = Math.min(canvas.clientWidth / basisImageWidth, canvas.clientHeight / basisImageHeight);
+    }
+    // Size the destination before centering a new frame or applying scroll.
+    const size = getExpectedCanvasSize(pixelMap.length);
+    const w = Math.max(1, Math.floor(size.width * zoomLevel));
+    const h = Math.max(1, Math.floor(size.height * zoomLevel));
+    for (const layer of imageLayers) {
+        const st = layer.importState;
+        const saved = layer.views[to];
+        if (saved) {
+            Object.assign(st, saved);
+            st.x = canvas.offsetLeft + st.relX;
+            st.y = canvas.offsetTop + st.relY;
+        } else if (toImage) {
+            const side = Math.max(16, Math.min(w, h) * 0.6);
+            placeOverlay(layer, { x: (w - side) / 2, y: (h - side) / 2, width: side, height: side });
+        }
+        st.isDragging = st.isResizing = st.isRotating = st.outOfBounds = false;
+        layer.overlayEl.classList.remove('import-outside');
+    }
+    clearDeleteZones();
+    invalidateAnimatedArtCache();
+    renderQR(false);
+    updateOverlayTransform();
+    if (toImage) syncCellSizeFromBasisBox();
+    document.getElementById('cell-size-input').value = CELL_SIZE.toFixed(1);
+    canvasWrapper.scrollLeft = view?.scrollX ?? 0;
+    canvasWrapper.scrollTop = view?.scrollY ?? 0;
+    refreshImageSizeControlVisibility();
+    updateOverlayVisibility();
 }
 
 function getBasisQrBoxInternal(
@@ -2140,7 +2207,7 @@ function updateDeleteZones(activeSides = { left: false, right: false, top: false
     };
     if (!zones.left || !zones.right || !zones.top || !zones.bottom) return;
 
-    const areaRect = previewArea ? previewArea.getBoundingClientRect() : canvasWrapper.getBoundingClientRect();
+    const areaRect = deleteHintLayer.getBoundingClientRect();
     const canvasRect = canvas.getBoundingClientRect();
     const aw = areaRect.width;
     const ah = areaRect.height;
@@ -2165,64 +2232,58 @@ function updateDeleteZones(activeSides = { left: false, right: false, top: false
     setDeleteZoneRect(zones.bottom, !!activeSides.bottom && bottomY < ah, 0, bottomY, aw, ah - bottomY);
 }
 
-function areAdjacentSides(a, b) {
-    const pair = `${a}|${b}`;
-    return pair === 'left|top' || pair === 'top|left' ||
-        pair === 'top|right' || pair === 'right|top' ||
-        pair === 'right|bottom' || pair === 'bottom|right' ||
-        pair === 'bottom|left' || pair === 'left|bottom';
-}
-
-function getPointerDeleteBounds() {
-    const targetRect = getImportMoveBoundaryRect();
-    const visualRect = getImportVisualRect();
-    const w = visualRect.right - visualRect.left;
-    const h = visualRect.bottom - visualRect.top;
-    const gx = importState.dragGrabOffsetX;
-    const gy = importState.dragGrabOffsetY;
-
-    // Boundary/importState live in canvas-wrapper content coordinates,
-    // while the delete-hint stripes are positioned inside the preview area;
-    // convert the bounds to that area-local coordinate system.
-    const wrapperRect = canvasWrapper.getBoundingClientRect();
-    const areaRect = previewArea ? previewArea.getBoundingClientRect() : wrapperRect;
-    const ox = wrapperRect.left - areaRect.left - canvasWrapper.scrollLeft;
-    const oy = wrapperRect.top - areaRect.top - canvasWrapper.scrollTop;
-
-    return {
-        left: targetRect.left - (w - gx) + ox,
-        right: targetRect.right + gx + ox,
-        top: targetRect.top - (h - gy) + oy,
-        bottom: targetRect.bottom + gy + oy
-    };
-}
-
-function getExceededSidesByDistance(imgRect, qrRect) {
-    const dist = {
-        left: Math.max(0, qrRect.left - imgRect.left),
-        right: Math.max(0, imgRect.right - qrRect.right),
-        top: Math.max(0, qrRect.top - imgRect.top),
-        bottom: Math.max(0, imgRect.bottom - qrRect.bottom)
-    };
-
-    const positive = Object.entries(dist)
-        .filter(([, v]) => v > 0)
-        .sort((a, b) => b[1] - a[1]);
-
-    const sides = { left: false, right: false, top: false, bottom: false };
-    if (positive.length === 0) return { sides, dist, hasExceed: false };
-
-    const [firstSide] = positive[0];
-    sides[firstSide] = true;
-
-    if (positive.length >= 2) {
-        const [secondSide] = positive[1];
-        if (areAdjacentSides(firstSide, secondSide)) {
-            sides[secondSide] = true;
+// Project both rectangles onto their four axes. At a rotated corner the
+// actual overlap ends before the axis-aligned bounding boxes separate.
+function getDeleteGeometry() {
+    const target = getImportMoveBoundaryRect();
+    const halfW = (target.right - target.left) / 2;
+    const halfH = (target.bottom - target.top) / 2;
+    const dx = importState.x + importState.width / 2 - target.left - halfW;
+    const dy = importState.y + importState.height / 2 - target.top - halfH;
+    const rad = getRotationRad(getImportRotationDeg());
+    const cos = Math.cos(rad), sin = Math.sin(rad);
+    // The overlay border is a control, not part of the painted image or QR.
+    const box = getDisplayedOverlayBox();
+    const w = box.width / 2, h = box.height / 2;
+    let left = -Infinity, right = Infinity, top = -Infinity, bottom = Infinity;
+    let outside = false;
+    for (const [a, b] of [[1, 0], [0, 1], [cos, sin], [-sin, cos]]) {
+        const radius = halfW * Math.abs(a) + halfH * Math.abs(b)
+            + w * Math.abs(a * cos + b * sin) + h * Math.abs(b * cos - a * sin);
+        if (Math.abs(a * dx + b * dy) >= radius - 1e-8) outside = true;
+        if (Math.abs(a) > 1e-8) {
+            left = Math.max(left, -b * dy / a - radius / Math.abs(a));
+            right = Math.min(right, -b * dy / a + radius / Math.abs(a));
+        }
+        if (Math.abs(b) > 1e-8) {
+            top = Math.max(top, -a * dx / b - radius / Math.abs(b));
+            bottom = Math.min(bottom, -a * dx / b + radius / Math.abs(b));
         }
     }
-
-    return { sides, dist, hasExceed: true };
+    const visual = getImportVisualRect();
+    const limitX = halfW + w * Math.abs(cos) + h * Math.abs(sin);
+    const limitY = halfH + w * Math.abs(sin) + h * Math.abs(cos);
+    if (Math.abs(dx) >= limitX || Math.abs(dy) >= limitY) {
+        right = limitX;
+        bottom = limitY;
+        left = -right;
+        top = -bottom;
+    }
+    const area = deleteHintLayer.getBoundingClientRect();
+    const wrapper = canvasWrapper.getBoundingClientRect();
+    const px = wrapper.left - canvasWrapper.scrollLeft + visual.left + importState.dragGrabOffsetX - area.left;
+    const py = wrapper.top - canvasWrapper.scrollTop + visual.top + importState.dragGrabOffsetY - area.top;
+    return {
+        outside,
+        sides: {
+            left: dx < 0 && dx <= left, right: dx > 0 && dx >= right,
+            top: dy < 0 && dy <= top, bottom: dy > 0 && dy >= bottom
+        },
+        bounds: {
+            left: px + left - dx, right: px + right - dx,
+            top: py + top - dy, bottom: py + bottom - dy
+        }
+    };
 }
 
 function clearDeleteZones() {
@@ -2449,81 +2510,8 @@ bindScaleControl(moduleScaleRange, moduleScaleValue, setModuleScalePercent);
                 imageBasisCb.checked = false;
                 return;
             }
-            const toBasis = imageBasisCb.checked;
-            if (importState.active && previewImg) {
-                const L = getActiveLayer();
-                if (toBasis) {
-                    const natW = previewImg.naturalWidth || previewImg.width || 1;
-                    const natH = previewImg.naturalHeight || previewImg.height || 1;
-                    if (!(basisImageWidth > 0 && basisImageHeight > 0)) {
-                        basisImageWidth = natW;
-                        basisImageHeight = natH;
-                    }
-                    if (L) L.lastNonBasisRect = {
-                        width: importState.width,
-                        height: importState.height,
-                        relX: importState.relX,
-                        relY: importState.relY
-                    };
-                    if (L) L.lastNonBasisCell = CELL_SIZE;
-                    if (L && L.lastBasisRect) {
-                        importState.width = L.lastBasisRect.width;
-                        importState.height = L.lastBasisRect.height;
-                        importState.relX = L.lastBasisRect.relX;
-                        importState.relY = L.lastBasisRect.relY;
-                        importState.x = canvas.offsetLeft + importState.relX;
-                        importState.y = canvas.offsetTop + importState.relY;
-                    } else {
-                        initImportOverlayByMode(natW, natH);
-                    }
-                } else {
-                    if (L) L.lastBasisRect = {
-                        width: importState.width,
-                        height: importState.height,
-                        relX: importState.relX,
-                        relY: importState.relY
-                    };
-                    if (L && L.lastNonBasisRect) {
-                        importState.width = L.lastNonBasisRect.width;
-                        importState.height = L.lastNonBasisRect.height;
-                        importState.relX = L.lastNonBasisRect.relX;
-                        importState.relY = L.lastNonBasisRect.relY;
-                    } else {
-                        const natW = previewImg.naturalWidth || previewImg.width || 1;
-                        const natH = previewImg.naturalHeight || previewImg.height || 1;
-                        const centerX = importState.relX + importState.width / 2;
-                        const centerY = importState.relY + importState.height / 2;
-                        importState.width = importState.width;
-                        importState.height = importState.width * (natH / natW);
-                        importState.relX = centerX - importState.width / 2;
-                        importState.relY = centerY - importState.height / 2;
-                    }
-                    importState.x = canvas.offsetLeft + importState.relX;
-                    importState.y = canvas.offsetTop + importState.relY;
-                    if (L && L.lastNonBasisCell != null) {
-                        CELL_SIZE = L.lastNonBasisCell;
-                        L.lastNonBasisCell = null;
-                        const cellSizeInput = document.getElementById('cell-size-input');
-                        if (cellSizeInput) cellSizeInput.value = CELL_SIZE.toFixed(1);
-                    } else {
-                        const candidate = getAutoCellSizeCandidate();
-                        if (candidate) {
-                            CELL_SIZE = candidate;
-                            const cellSizeInput = document.getElementById('cell-size-input');
-                            if (cellSizeInput) cellSizeInput.value = candidate.toFixed(1);
-                        }
-                    }
-                }
-
-                renderQR(false);
-                updateOverlayTransform();
-                await applyImport(false, previewImg, true);
-                syncImageSizeInputs();
-            } else {
-                renderQR(false);
-            }
-            refreshImageSizeControlVisibility();
-            updateOverlayVisibility();
+            switchCanvasBasis(imageBasisCb.checked);
+            await applyImport(false, previewImg, true);
         });
     }
 
@@ -2977,6 +2965,12 @@ bindScaleControl(moduleScaleRange, moduleScaleValue, setModuleScalePercent);
     // Move and Up are global (in case mouse leaves overlay)
     document.addEventListener('mousemove', moveImportDrag);
     document.addEventListener('mouseup', endImportDrag);
+    window.addEventListener('blur', () => {
+        if (importState.isDragging || importState.isResizing || importState.isRotating) {
+            resetImportGesture();
+            updateOutOfBoundsState();
+        }
+    });
 
     canvas.setAttribute('tabindex', '0');
     canvas.addEventListener('mousedown', (e) => {
@@ -4934,7 +4928,8 @@ function paintQR(canvas, ctx, generatedQR, drawnPixels, isExport, imageOverride,
     const compositeReady = forceCompositeSource || (!!compositeCanvas && hasAnyImageReady());
     const compositeSource = compositeCanvas || (forceCompositeSource ? imageOverride : null);
 
-    if ((imageReady || compositeReady) && importState.width > 0 && (basisMode || embedImage || artisticMode)) {
+    const sampleEyes = [finderStyle, alignStyle].some(style => style === 'aurora' || style === 'cross-clear');
+    if ((imageReady || compositeReady) && importState.width > 0 && (basisMode || embedImage || artisticMode || sampleEyes)) {
         try {
             hasImage = true;
             const offCan = document.createElement('canvas');
@@ -5186,8 +5181,10 @@ downRight: r < count - 1 && c < count - 1 && finalDark[r + 1][c + 1] === isDark 
                 )) {
                     if (exportTransparentEyeCutouts) {
                         ctx.clearRect(x, y, moduleW, moduleH);
+                        continue;
                     }
-                    continue;
+                    if (embedImage) continue;
+                    isDark = !!getTargetColorFromLuminance(sampledLum * 255);
                 }
 
                 if (eyeStyle === 'aurora' && covered) {
@@ -5513,6 +5510,7 @@ function redo() {
 
 function handleWheel(e) {
     e.preventDefault();
+    if (importState.isDragging || importState.isResizing || importState.isRotating) return;
     
     // 1. Horizontal Scroll (Ctrl + Shift + Wheel)
     if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
@@ -5579,68 +5577,20 @@ function handleWheel(e) {
     const ratio = zoomLevel / oldZoom;
     if (ratio === 1) return; // No change
 
-    // Update Image State to stick to Canvas Content
-    if (importState.active || importState.width > 0) {
-        importState.relX *= ratio;
-        importState.relY *= ratio;
-        importState.width *= ratio;
-        importState.height *= ratio;
-    }
-
-    // New Dimensions
-    const newW = Math.floor(canvas.width * zoomLevel);
-    const newH = Math.floor(canvas.height * zoomLevel);
-    
+    const newW = Math.max(1, Math.floor(canvas.width * zoomLevel));
+    const newH = Math.max(1, Math.floor(canvas.height * zoomLevel));
     canvas.style.width = newW + 'px';
     canvas.style.height = newH + 'px';
-    
-    // Adjust Scroll to keep Ratio
-    // We want the point under the mouse (rx, ry) to remain under the mouse.
-    // New Content Pos = NewSize * rx
-    // New Scroll Pos = New Content Pos - MouseX + NewCanvasOffset? 
-    // Actually, simple formula: 
-    // NewScroll = OldScroll + (MouseRelToContent * (Ratio - 1))
-    // But we are in a scroll wrapper.
-    
-    // Let's use the explicit logic:
-    // New Pixel X of point = newSize * rx + cLeftNew (cLeft usually 0 or centered margin)
-    // Wait, if css changed to block/absolute, cLeft might change or stay 0.
-    // Assuming cLeft stays relatively 0 (top-left aligned in scroll view):
-    
-    canvasWrapper.scrollLeft = (newW * rx) - mouseX + (cLeft * ratio);
-    canvasWrapper.scrollTop = (newH * ry) - mouseY + (cTop * ratio);
-    
-    // Correction: Standard Zoom-At-Cursor logic for scroll containers
-    // Wrapper.scrollLeft += (mouseX + scrollLeft) * (rate - 1) ? No.
-    // Correct: 
-    // newScrollLeft = (scrollLeft + mouseX) * ratio - mouseX
-    // IF content is at 0,0. 
-    // Since we have offsets, stick to previous reliable formula or this simpler one.
-    // Previous: canvasWrapper.scrollLeft = (newSize * rx) - mouseX;
-    // This worked well when cLeft was negligible. With new centering layout, let's keep it but re-verify.
-    // Actually let's just stick to the previous working one:
-    canvasWrapper.scrollLeft = (newW * rx + cLeft) - mouseX;
-    // Previous: (newSize * rx) - mouseX. 
-    // (newSize * rx) is the new Pixel Position relative to Canvas Origin.
-    // - mouseX shifts it so that pixel is at mouseX visual spot.
-    // This assumes Canvas Origin is at (ScrollLeft + 0).
-    // If Canvas has Margin, Canvas Origin is at (ScrollLeft + Margin).
-    // So if we ignore Margin change, it's roughly correct.
-    canvasWrapper.scrollLeft = (newW * rx) - mouseX;
-    canvasWrapper.scrollTop = (newH * ry) - mouseY;
-
-    // Update Absolute X/Y based on new Pos
-    if (importState.active || importState.width > 0) {
-        const newCLeft = canvas.offsetLeft;
-        const newCTop = canvas.offsetTop;
-        
-        // This 'x/y' is absolute in wrapper document flow. 
-        // ImportState.relX is distance from Canvas Border.
-        importState.x = newCLeft + importState.relX;
-        importState.y = newCTop + importState.relY;
-        
-        updateOverlayTransform();
+    for (const layer of imageLayers) {
+        const box = getDisplayedOverlayBox(layer.importState, layer.overlayEl);
+        placeOverlay(layer, {
+            x: box.x * newW / currentW, y: box.y * newH / currentH,
+            width: box.width * newW / currentW, height: box.height * newH / currentH
+        });
     }
+    updateOverlayTransform();
+    canvasWrapper.scrollLeft = canvas.offsetLeft + newW * rx - mouseX;
+    canvasWrapper.scrollTop = canvas.offsetTop + newH * ry - mouseY;
 }
 
 
@@ -6596,9 +6546,10 @@ async function handleImageUpload(e) {
     const file = e.target.files[0];
     if (!file) return;
 
-    lastNonBasisImportRect = null;
-    lastBasisImportRect = null;
-    lastNonBasisCellSize = null;
+    if (isImageBasisMode()) {
+        imageBasisCb.checked = false;
+        switchCanvasBasis(false);
+    }
 
     stopGifPreview();
     invalidateAnimatedArtCache();
@@ -6860,10 +6811,6 @@ function createDefaultImportState() {
         relX: 0,
         relY: 0,
         isDragging: false,
-        lastX: 0,
-        lastY: 0,
-        lastMoveDx: 0,
-        lastMoveDy: 0,
         dragGrabOffsetX: 0,
         dragGrabOffsetY: 0,
         imageRotationDeg: 0,
@@ -6917,6 +6864,7 @@ function registerActiveLayer(uploadInfoObj, imgEl, natW, natH, overlayEl) {
     };
     imageLayers.push(L);
     activeImageIndex = imageLayers.length - 1;
+    imageRotationDeg = L.imageRotationDeg;
     importState = L.importState;
     importOverlay = L.overlayEl;
     previewImg = L.img;
@@ -6934,6 +6882,7 @@ function setActiveLayer(index) {
     invalidateAnimatedArtCache();
     activeImageIndex = index;
     const L = imageLayers[index];
+    imageRotationDeg = L.imageRotationDeg;
     importState = L.importState;
     importOverlay = L.overlayEl;
     previewImg = L.img;
@@ -7003,6 +6952,12 @@ function removeImageLayer(index) {
         };
         basisImageWidth = 0;
         basisImageHeight = 0;
+        if (modeViews.qr && isImageBasisMode()) {
+            CELL_SIZE = modeViews.qr.cell;
+            zoomLevel = modeViews.qr.zoomLevel;
+        }
+        modeViews.qr = modeViews.image = null;
+        imageRotationDeg = 0;
         hasImageUpload = false;
         setCoveredModuleScalePercent(50, false);
         setImageColorOptionsVisible(false);
@@ -7026,6 +6981,7 @@ function removeImageLayer(index) {
         if (activeImageIndex >= imageLayers.length) activeImageIndex = imageLayers.length - 1;
         if (activeImageIndex >= index) activeImageIndex = Math.max(0, index === 0 ? 0 : index - 1);
         const L2 = imageLayers[activeImageIndex];
+        imageRotationDeg = L2.imageRotationDeg;
         importState = L2.importState;
         importOverlay = L2.overlayEl;
         previewImg = L2.img;
@@ -7067,7 +7023,7 @@ function updateAllLayerOverlays() {
         const st = L.importState;
         const ov = L.overlayEl;
         if (!ov) continue;
-        if (st.active && st.width > 0 && st.height > 0 && (basis || embedOn)) {
+        if (st.active && st.width > 0 && st.height > 0 && (basis ? i === activeImageIndex : embedOn)) {
             ov.style.display = 'block';
             ov.style.width = st.width + 'px';
             ov.style.height = st.height + 'px';
@@ -7124,7 +7080,8 @@ function refreshLayerPanel() {
 }
 
 function onLayerOverlayMouseDown(e) {
-    if (e.target.tagName === 'BUTTON') return;
+    if (e.button !== 0 || e.target.tagName === 'BUTTON') return;
+    resetImportGesture();
     const ov = e.target.closest('.layer-overlay, #import-overlay');
     if (ov) {
         const idx = imageLayers.findIndex((L) => L.overlayEl === ov);
@@ -7197,17 +7154,12 @@ function getQrGridCanvasSize() {
 // canvas-wrapper-relative coordinates. Falls back to the whole canvas rect
 // when no QR has been generated yet.
 function getQrMatrixRect() {
-    const gridPx = getQrGridCanvasSize() * zoomLevel;
-    if (gridPx <= 0) {
-        return getQrRect();
-    }
-    const left = canvas.offsetLeft + outerMarginPx * zoomLevel;
-    const top = canvas.offsetTop + outerMarginPx * zoomLevel;
+    const rect = getQrRect();
+    const marginX = outerMarginPx * (rect.right - rect.left) / canvas.width;
+    const marginY = outerMarginPx * (rect.bottom - rect.top) / canvas.height;
     return {
-        left,
-        top,
-        right: left + gridPx,
-        bottom: top + gridPx
+        left: rect.left + marginX, right: rect.right - marginX,
+        top: rect.top + marginY, bottom: rect.bottom - marginY
     };
 }
 
@@ -7224,9 +7176,6 @@ function getQrRect() {
     };
 }
 
-function hasOverlap(a, b) {
-    return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
-}
 
 function clampToKeepCanvasOverlap(nextX, nextY) {
     const boundaryRect = getImportMoveBoundaryRect();
@@ -7251,16 +7200,11 @@ function updateOutOfBoundsState() {
         clearDeleteZones();
         return false;
     }
-    const visualRect = getImportVisualRect();
-    const boundaryRect = getImportMoveBoundaryRect();
-    const exceed = getExceededSidesByDistance(visualRect, boundaryRect);
-    const overlap = hasOverlap(visualRect, boundaryRect);
-    importState.outOfBounds = !overlap;
-    const isPointerDragging = importState.isDragging || importState.isResizing;
-    if (importState.outOfBounds && isPointerDragging) {
+    const { outside, sides, bounds } = getDeleteGeometry();
+    importState.outOfBounds = outside;
+    if (outside && (importState.isDragging || importState.isResizing)) {
         importOverlay.classList.add('import-outside');
-        const bounds = getPointerDeleteBounds();
-        updateDeleteZones(exceed.sides, bounds);
+        updateDeleteZones(sides, bounds);
     } else {
         importOverlay.classList.remove('import-outside');
         clearDeleteZones();
@@ -7332,19 +7276,16 @@ function startImportDrag(e) {
         e.preventDefault();
         importState.isResizing = true;
         importState.resizeHandle = e.target.dataset.handle;
-        importState.lastX = e.clientX;
-        importState.lastY = e.clientY;
         const rad = getRotationRad(getImportRotationDeg());
         const { x, y, width, height } = importState;
         importState.resizeStart = {
             x, y, width, height, clientX: e.clientX, clientY: e.clientY,
             cos: Math.cos(rad), sin: Math.sin(rad)
         };
-        importState.lastMoveDx = 0;
-        importState.lastMoveDy = 0;
+        const pointer = getPointerInCanvasWrapper(e);
         const visualRect = getImportVisualRect();
-        importState.dragGrabOffsetX = (visualRect.right - visualRect.left) / 2;
-        importState.dragGrabOffsetY = (visualRect.bottom - visualRect.top) / 2;
+        importState.dragGrabOffsetX = pointer.x - visualRect.left;
+        importState.dragGrabOffsetY = pointer.y - visualRect.top;
         e.stopPropagation();
         
         // Save history BEFORE modify
@@ -7357,10 +7298,6 @@ function startImportDrag(e) {
     
     e.preventDefault();
     importState.isDragging = true;
-    importState.lastX = e.clientX;
-    importState.lastY = e.clientY;
-    importState.lastMoveDx = 0;
-    importState.lastMoveDy = 0;
     const pointer = getPointerInCanvasWrapper(e);
     const visualRect = getImportVisualRect();
     importState.dragGrabOffsetX = pointer.x - visualRect.left;
@@ -7401,36 +7338,29 @@ function moveImportDrag(e) {
         didChange = true;
     } else if (importState.isResizing) {
         e.preventDefault();
-        const dx = e.clientX - importState.lastX;
-        const dy = e.clientY - importState.lastY;
-        importState.lastMoveDx = dx;
-        importState.lastMoveDy = dy;
         Object.assign(importState, resizeImportBox(
             importState.resizeStart, importState.resizeHandle, e.clientX, e.clientY
         ));
+        const pointer = getPointerInCanvasWrapper(e);
+        const visual = getImportVisualRect();
+        importState.dragGrabOffsetX = pointer.x - visual.left;
+        importState.dragGrabOffsetY = pointer.y - visual.top;
         
-        importState.lastX = e.clientX;
-        importState.lastY = e.clientY;
-        updateOverlayTransform();
         syncRel();
+        updateOverlayTransform();
         if (isImageBasisMode()) {
             syncCellSizeFromBasisBox();
         }
         didChange = true;
-    } else if (importState.isDragging) { // Added else if to separate logic
+    } else if (importState.isDragging) {
         e.preventDefault();
-        const dx = e.clientX - importState.lastX;
-        const dy = e.clientY - importState.lastY;
-        importState.lastMoveDx = dx;
-        importState.lastMoveDy = dy;
+        const pointer = getPointerInCanvasWrapper(e);
+        const visual = getImportVisualRect();
+        importState.x += pointer.x - visual.left - importState.dragGrabOffsetX;
+        importState.y += pointer.y - visual.top - importState.dragGrabOffsetY;
         
-        importState.x += dx;
-        importState.y += dy;
-        importState.lastX = e.clientX;
-        importState.lastY = e.clientY;
-        
-        updateOverlayTransform();
         syncRel();
+        updateOverlayTransform();
         didChange = true;
     }
     
@@ -7455,16 +7385,18 @@ function endImportDrag() {
         applyImport(true, previewImg, true);
     }
     
+    resetImportGesture();
+    updateOutOfBoundsState();
+}
+
+function resetImportGesture() {
     importState.isDragging = false;
     importState.isResizing = false;
     importState.isRotating = false;
     importState.rotationTarget = null;
     importState.resizeHandle = null;
     importState.resizeStart = null;
-    importState.lastMoveDx = 0;
-    importState.lastMoveDy = 0;
     clearDeleteZones();
-    updateOutOfBoundsState();
 }
 
 function scaleImportImg(e) {
